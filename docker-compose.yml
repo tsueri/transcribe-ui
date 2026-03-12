@@ -1,0 +1,52 @@
+services:
+
+  # ── Voxtral / vLLM inference server ────────────────────────────────────────
+  vllm:
+    build:
+      context: ./vllm
+      args:
+        VLLM_DEVICE: ${VLLM_DEVICE:-cpu}
+    image: voxtral-vllm:latest
+    environment:
+      # Optional: HuggingFace token for gated models (not required for this model)
+      HF_TOKEN: ${HF_TOKEN:-}
+      # Max accepted audio size (MB) for /v1/audio/transcriptions
+      VLLM_MAX_AUDIO_CLIP_FILESIZE_MB: ${VLLM_MAX_AUDIO_CLIP_FILESIZE_MB:-200}
+    volumes:
+      # Persist downloaded model weights across container restarts
+      - hf-cache:/root/.cache/huggingface
+    ports:
+      - "8000:8000"
+    # vLLM can take several minutes to download the model on first run
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 20
+      start_period: 300s
+    restart: unless-stopped
+    # Give the container enough shared memory for PyTorch
+    shm_size: "2gb"
+
+  # ── Web UI / FastAPI app ────────────────────────────────────────────────────
+  app:
+    build:
+      context: ./app
+    image: voxtral-app:latest
+    environment:
+      VLLM_BASE_URL: http://vllm:8000/v1
+      MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
+      MAX_QUEUED_JOBS: ${MAX_QUEUED_JOBS:-10}
+      JOB_TTL_SECONDS: ${JOB_TTL_SECONDS:-3600}
+      LOCAL_TRANSCRIBE_TIMEOUT_SECONDS: ${LOCAL_TRANSCRIBE_TIMEOUT_SECONDS:-600}
+      LOCAL_CHUNK_SECONDS: ${LOCAL_CHUNK_SECONDS:-480}
+    ports:
+      - "8080:8080"
+    depends_on:
+      vllm:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  hf-cache:
+    driver: local

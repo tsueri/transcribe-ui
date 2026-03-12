@@ -1,0 +1,21 @@
+# GPU override — merge with the base compose file:
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build
+#
+# Requirements on the host:
+#   - NVIDIA driver >= 525
+#   - NVIDIA Container Toolkit (nvidia-ctk) installed and configured
+#     https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html
+
+services:
+  vllm:
+    build:
+      args:
+        VLLM_DEVICE: gpu
+    image: voxtral-vllm:gpu
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

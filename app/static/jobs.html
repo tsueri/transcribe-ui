@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Voxtral Job</title>
+  <link rel="stylesheet" href="/static/style.css?v=12" />
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Transcription Job</h1>
+      <p class="subtitle">You can leave this page and return later.</p>
+      <div id="server-status" class="status-badge checking">Checking server...</div>
+    </header>
+
+    <main>
+      <section class="card">
+        <h2 id="job-title">Job</h2>
+        <div class="progress-bar-wrapper">
+          <div id="progress-bar" class="progress-bar"></div>
+        </div>
+        <p id="progress-label" class="progress-label">Waiting for status...</p>
+        <p id="queue-label" class="queue-label"></p>
+        <p id="progress-granularities" class="hint hidden"></p>
+      </section>
+
+      <section id="error-section" class="card error-card hidden" aria-live="assertive">
+        <h2>Error</h2>
+        <p id="error-message"></p>
+        <a href="/" class="btn btn-secondary">Start New Job</a>
+      </section>
+
+      <section id="results-section" class="card results-card hidden" aria-live="polite">
+        <div class="results-header">
+          <h2>Transcription</h2>
+          <div class="results-meta">
+            <span id="results-filename" class="meta-badge"></span>
+            <span id="results-language" class="meta-badge"></span>
+            <span id="results-provider" class="meta-badge"></span>
+            <span id="results-options" class="meta-badge"></span>
+            <span id="results-granularities" class="meta-badge hidden"></span>
+            <span id="results-subtitle-source" class="meta-badge hidden"></span>
+          </div>
+        </div>
+
+        <textarea id="results-text" class="results-textarea" spellcheck="false" readonly></textarea>
+
+        <details id="timestamps-panel" class="timestamps-panel hidden">
+          <summary>Word-level timestamps</summary>
+          <pre id="timestamps-output" class="timestamps-output"></pre>
+        </details>
+
+        <div class="results-actions">
+          <button id="copy-btn" class="btn btn-secondary">Copy</button>
+          <button id="download-txt" class="btn btn-secondary">.txt</button>
+          <button id="download-srt" class="btn btn-secondary hidden">.srt</button>
+          <button id="download-vtt" class="btn btn-secondary hidden">.vtt</button>
+          <a href="/" class="btn btn-outline">New Transcription</a>
+        </div>
+        <p id="subtitle-note" class="hint hidden"></p>
+      </section>
+    </main>
+
+    <footer>
+      <p><a href="https://github.com/tsueri/Voxtral-UI" target="_blank" rel="noopener">Voxtral-UI</a> - MIT License</p>
+    </footer>
+  </div>
+
+  <script src="/static/jobs.js?v=12"></script>
+</body>
+</html>
