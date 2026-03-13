@@ -174,8 +174,8 @@ def normalize_context_bias(raw: str | None) -> tuple[str, int]:
         token = re.sub(r"\s+", "_", token)
         if not token:
             continue
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", token):
-            raise ValueError("context_bias tokens may only contain letters, numbers, '_' or '-'.")
+        if not re.fullmatch(r"[\w-]+", token):
+            raise ValueError("context_bias tokens may only contain letters (including accented), numbers, '_' or '-'.")
         normalized_tokens.append(token)
 
     if not normalized_tokens:
@@ -401,10 +401,59 @@ def _transcribe_mistral_wav_sync(
             kwargs["context_bias"] = context_bias
 
         try:
-            with open(wav_path, "rb") as f:
-                transcription = client.audio.transcriptions.complete(file=f, **kwargs)
-        except Exception as exc:
-            raise RuntimeError(f"Mistral API transcription failed: {exc}") from exc
+            sdk_error_cls = getattr(
+                importlib.import_module("mistralai.client.errors"), "SDKError", None
+            )
+        except Exception:
+            sdk_error_cls = None
+
+        _RETRYABLE_STATUS_CODES = {429, 502, 503, 504}
+        _RETRY_DELAYS = [4, 8, 16]
+
+        last_exc: Exception | None = None
+        transcription: Any = None
+        for attempt in range(len(_RETRY_DELAYS) + 1):
+            if attempt > 0:
+                delay = _RETRY_DELAYS[attempt - 1]
+                logging.getLogger(__name__).warning(
+                    "Mistral API transcription attempt %d failed, retrying in %ds...",
+                    attempt,
+                    delay,
+                )
+                time.sleep(delay)
+            try:
+                with open(wav_path, "rb") as f:
+                    transcription = client.audio.transcriptions.complete(
+                        file={"content": f, "file_name": "audio.wav"}, **kwargs
+                    )
+                last_exc = None
+                break
+            except httpx.TimeoutException as exc:
+                # Network-level timeout before any HTTP response
+                if attempt < len(_RETRY_DELAYS):
+                    last_exc = exc
+                    continue
+                raise RuntimeError(
+                    f"Mistral API transcription failed (SDK, network timeout): {exc}"
+                ) from exc
+            except Exception as exc:
+                # Check if this is an SDKError with a retryable status code
+                if (
+                    sdk_error_cls is not None
+                    and isinstance(exc, sdk_error_cls)
+                    and getattr(exc, "status_code", None) in _RETRYABLE_STATUS_CODES
+                    and attempt < len(_RETRY_DELAYS)
+                ):
+                    last_exc = exc
+                    continue
+                raise RuntimeError(
+                    f"Mistral API transcription failed (SDK): {exc}"
+                ) from exc
+
+        if last_exc is not None:
+            raise RuntimeError(
+                f"Mistral API transcription failed (SDK, retries exhausted): {last_exc}"
+            ) from last_exc
 
         if hasattr(transcription, "model_dump"):
             return transcription.model_dump()
@@ -430,21 +479,56 @@ def _transcribe_mistral_wav_sync(
     if context_bias:
         data.append(("context_bias", context_bias))
 
+    _RETRYABLE_STATUS_CODES = {429, 502, 503, 504}
+    _RETRY_DELAYS = [4, 8, 16]
+
     headers = {"Authorization": f"Bearer {MISTRAL_API_KEY}"}
-    try:
-        with httpx.Client(timeout=600.0) as client:
-            with open(wav_path, "rb") as f:
-                files: list[tuple[str, Any]] = [
-                    *[(k, (None, v)) for (k, v) in data],
-                    ("file", ("audio.wav", f, "audio/wav")),
-                ]
-                resp = client.post(
-                    f"{MISTRAL_API_BASE_URL}/audio/transcriptions",
-                    headers=headers,
-                    files=files,
-                )
-    except Exception as exc:
-        raise RuntimeError(f"Mistral API transcription failed: {exc}") from exc
+    last_exc: Exception | None = None
+    resp: httpx.Response | None = None
+
+    for attempt in range(len(_RETRY_DELAYS) + 1):
+        if attempt > 0:
+            delay = _RETRY_DELAYS[attempt - 1]
+            logging.getLogger(__name__).warning(
+                "Mistral API transcription attempt %d failed, retrying in %ds...",
+                attempt,
+                delay,
+            )
+            time.sleep(delay)
+        try:
+            with httpx.Client(timeout=600.0) as client:
+                with open(wav_path, "rb") as f:
+                    files: list[tuple[str, Any]] = [
+                        *[(k, (None, v)) for (k, v) in data],
+                        ("file", ("audio.wav", f, "audio/wav")),
+                    ]
+                    resp = client.post(
+                        f"{MISTRAL_API_BASE_URL}/audio/transcriptions",
+                        headers=headers,
+                        files=files,
+                    )
+        except httpx.TimeoutException as exc:
+            if attempt < len(_RETRY_DELAYS):
+                last_exc = exc
+                continue
+            raise RuntimeError(
+                f"Mistral API transcription failed (httpx, timeout): {exc}"
+            ) from exc
+        except Exception as exc:
+            raise RuntimeError(
+                f"Mistral API transcription failed (httpx): {exc}"
+            ) from exc
+
+        if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < len(_RETRY_DELAYS):
+            last_exc = RuntimeError(f"HTTP {resp.status_code}")
+            continue
+
+        break
+
+    if resp is None:
+        raise RuntimeError(
+            f"Mistral API transcription failed (httpx, retries exhausted): {last_exc}"
+        ) from last_exc
 
     if resp.status_code != 200:
         detail = resp.text

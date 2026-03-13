@@ -159,8 +159,18 @@ class TestNormalizeContextBias:
             normalize_context_bias(",,,")
 
     def test_invalid_chars_raises(self):
-        with pytest.raises(ValueError, match="letters, numbers"):
+        with pytest.raises(ValueError, match="letters"):
             normalize_context_bias("Chicago@#!")
+
+    def test_unicode_chars_allowed(self):
+        result, count = normalize_context_bias("München,café,Ångström,naïve,résumé")
+        assert result == "München,café,Ångström,naïve,résumé"
+        assert count == 5
+
+    def test_umlauts_allowed(self):
+        result, count = normalize_context_bias("äöü,ÄÖÜ,straße")
+        assert result == "äöü,ÄÖÜ,straße"
+        assert count == 3
 
     def test_max_100_tokens(self):
         tokens = ",".join(f"token{i}" for i in range(101))

@@ -116,8 +116,8 @@ function normalizeContextBias(raw) {
     throw new Error('Context bias supports at most 100 terms.');
   }
   for (const token of tokens) {
-    if (!/^[A-Za-z0-9_-]+$/.test(token)) {
-      throw new Error("Context bias terms may only contain letters, numbers, '_' or '-'.");
+    if (!/^[\p{L}\p{N}_-]+$/u.test(token)) {
+      throw new Error("Context bias terms may only contain letters (including accented), numbers, '_' or '-'.");
     }
   }
   return tokens.join(',');
