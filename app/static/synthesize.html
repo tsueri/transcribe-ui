@@ -38,6 +38,21 @@
             required
             autofocus
           ></textarea>
+          <p id="synthesis-char-counter" class="hint" role="status" aria-live="polite">
+            0 / … characters
+          </p>
+          <p id="synthesis-validation" class="hint" role="status"></p>
+
+          <div class="options-row">
+            <label for="synthesis-file" class="label">Load Text File</label>
+            <input id="synthesis-file" type="file" accept=".txt,.md" />
+          </div>
+          <p class="hint">
+            Text files are read locally in your browser. Your text is sent
+            only to your self-hosted Nemotron server when you submit.
+          </p>
+          <p class="hint">Punctuation and capitalization improve speech quality.</p>
+          <p class="hint">Long text can take several minutes to synthesize.</p>
 
           <div class="options-row">
             <label for="synthesis-language" class="label">Language</label>
@@ -72,6 +87,6 @@
     </footer>
   </div>
 
-  <script src="/static/synthesize.js?v=3"></script>
+  <script src="/static/synthesize.js?v=4"></script>
 </body>
 </html>

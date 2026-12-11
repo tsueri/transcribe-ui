@@ -50,6 +50,10 @@ class FakeElement {
     this.listeners.set(type, listener);
   }
 
+  setAttribute(name, value) {
+    this[name] = value;
+  }
+
   appendChild(child) {
     this.children.push(child);
   }
@@ -339,6 +343,11 @@ test('missing, incomplete, and wrong-kind sources leave synthesis usable with a 
       assert.notEqual(elements.get('synthesis-text').readOnly, true);
       assert.equal(elements.get('synthesis-language').disabled, false);
       assert.equal(elements.get('synthesis-voice').disabled, false);
+      assert.equal(elements.get('synthesize-btn').disabled, true);
+
+      const text = elements.get('synthesis-text');
+      text.value = 'Enter replacement text.';
+      text.listeners.get('input')();
       assert.equal(elements.get('synthesize-btn').disabled, false);
     });
   }
