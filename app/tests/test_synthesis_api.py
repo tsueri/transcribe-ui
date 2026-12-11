@@ -244,6 +244,24 @@ def test_create_synthesis_job_returns_shareable_urls_and_polls_without_source_te
     assert "options" not in payload
 
 
+def test_queued_synthesis_jobs_report_their_synthesis_queue_position(
+    client: TestClient,
+) -> None:
+    first = create_synthesis(client).json()
+    second = create_synthesis(client).json()
+
+    first_status = client.get(first["status_url"]).json()
+    second_status = client.get(second["status_url"]).json()
+
+    assert first_status["queue_name"] == "nemotron-tts"
+    assert second_status["queue_name"] == "nemotron-tts"
+    assert first_status["queue_position"] == 1
+    assert second_status["queue_position"] == 2
+
+    main.JOBS[first["job_id"]]["status"] = "processing"
+    assert client.get(second["status_url"]).json()["queue_position"] == 1
+
+
 def create_transcription(client: TestClient) -> Any:
     return client.post(
         "/api/jobs",

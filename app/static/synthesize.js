@@ -4,6 +4,9 @@ const synthesisForm = document.getElementById('synthesis-form');
 const synthesisText = document.getElementById('synthesis-text');
 const synthesisLanguage = document.getElementById('synthesis-language');
 const synthesisVoice = document.getElementById('synthesis-voice');
+const synthesisCharCounter = document.getElementById('synthesis-char-counter');
+const synthesisValidation = document.getElementById('synthesis-validation');
+const synthesisFile = document.getElementById('synthesis-file');
 const synthesisAvailability = document.getElementById('synthesis-availability');
 const synthesisUnavailable = document.getElementById('synthesis-unavailable');
 const synthesizeBtn = document.getElementById('synthesize-btn');
@@ -15,9 +18,31 @@ const errorDismiss = document.getElementById('error-dismiss');
 
 let submitting = false;
 let synthesisAvailable = false;
+let synthesisMaxChars = null;
+
+function validateText() {
+  const text = synthesisText.value.trim();
+  const count = text.length;
+  let error = '';
+  if (!text) {
+    error = 'Enter some text to synthesize.';
+  } else if (synthesisMaxChars !== null && count > synthesisMaxChars) {
+    error = `Text is ${count} characters; the maximum is ${synthesisMaxChars}.`;
+  }
+  return { text, count, error };
+}
 
 function updateSubmitState() {
-  synthesizeBtn.disabled = submitting || !synthesisAvailable;
+  const validation = validateText();
+  const maximum = synthesisMaxChars === null ? '…' : synthesisMaxChars;
+  synthesisCharCounter.textContent = `${validation.count} / ${maximum} characters`;
+  synthesisValidation.textContent = validation.error;
+  synthesisText.setAttribute('aria-invalid', String(
+    Boolean(validation.error && synthesisText.value.length > 0),
+  ));
+  synthesisFile.disabled = submitting;
+  synthesizeBtn.disabled = submitting || !synthesisAvailable || Boolean(validation.error);
+  return validation;
 }
 
 function setSubmitting(active) {
@@ -71,6 +96,8 @@ async function loadCapabilities() {
     const response = await fetch('/api/synthesis/capabilities');
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const capabilities = await response.json();
+    const maximum = Number(capabilities.max_chars);
+    synthesisMaxChars = Number.isFinite(maximum) && maximum > 0 ? maximum : null;
     populateChoices(capabilities);
     if (!capabilities.available) {
       showUnavailable();
@@ -89,17 +116,48 @@ async function loadCapabilities() {
   updateSubmitState();
 }
 
+synthesisText.addEventListener('input', () => {
+  errorSection.classList.add('hidden');
+  updateSubmitState();
+});
+
+synthesisFile.addEventListener('change', () => {
+  const file = synthesisFile.files[0];
+  if (!file) return;
+
+  const filename = file.name.toLowerCase();
+  if (!filename.endsWith('.txt') && !filename.endsWith('.md')) {
+    showError('Choose a .txt or .md text file.');
+    synthesisFile.value = '';
+    return;
+  }
+
+  errorSection.classList.add('hidden');
+  const reader = new FileReader();
+  reader.addEventListener('load', () => {
+    synthesisText.value = reader.result;
+    synthesisFile.value = '';
+    updateSubmitState();
+  });
+  reader.addEventListener('error', () => {
+    showError('The text file could not be read. Please try again.');
+    synthesisFile.value = '';
+  });
+  reader.readAsText(file);
+});
+
 errorDismiss.addEventListener('click', () => errorSection.classList.add('hidden'));
 
 synthesisForm.addEventListener('submit', async event => {
   event.preventDefault();
   if (submitting || !synthesisAvailable) return;
 
-  const text = synthesisText.value.trim();
-  if (!text) {
-    showError('Enter some text to synthesize.');
+  const validation = updateSubmitState();
+  if (validation.error) {
+    showError(validation.error);
     return;
   }
+  const text = validation.text;
 
   setSubmitting(true);
   errorSection.classList.add('hidden');
@@ -124,4 +182,5 @@ synthesisForm.addEventListener('submit', async event => {
   }
 });
 
+updateSubmitState();
 loadCapabilities();

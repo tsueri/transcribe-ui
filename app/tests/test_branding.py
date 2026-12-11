@@ -94,9 +94,9 @@ def test_synthesis_form_uses_model_capabilities_and_explains_unavailability() ->
     assert 'id="synthesis-availability"' in response.text
     assert "server configuration" in response.text
     assert '<button id="synthesize-btn" class="btn btn-primary" type="submit" disabled>' in response.text
-    assert "/static/synthesize.js?v=2" in response.text
+    assert "/static/synthesize.js?v=3" in response.text
 
-    script = client.get("/static/synthesize.js?v=2")
+    script = client.get("/static/synthesize.js?v=3")
     assert script.status_code == 200
     assert "/api/synthesis/capabilities" in script.text
     assert "capabilities.voices" in script.text
