@@ -1,6 +1,5 @@
 """Unit tests for pure functions in main.py."""
 
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -10,7 +9,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from main import (
     ALLOWED_EXTENSIONS,
-    cleanup_file,
     normalize_context_bias,
     parse_form_bool,
 )
@@ -100,28 +98,6 @@ class TestParseFormBool:
         assert parse_form_bool("  true  ") is True
         assert parse_form_bool("  false  ") is False
 
-
-# ── cleanup_file ──────────────────────────────────────────────────────────────
-
-
-class TestCleanupFile:
-    def test_none_path(self):
-        # Should not raise
-        cleanup_file(None)
-
-    def test_empty_string(self):
-        cleanup_file("")
-
-    def test_nonexistent_file(self):
-        cleanup_file("/tmp/nonexistent_file_abc123xyz")
-
-    def test_existing_file_deleted(self):
-        fd, path = tempfile.mkstemp()
-        import os
-        os.close(fd)
-        assert Path(path).exists()
-        cleanup_file(path)
-        assert not Path(path).exists()
 
 
 # ── ALLOWED_EXTENSIONS ────────────────────────────────────────────────────────

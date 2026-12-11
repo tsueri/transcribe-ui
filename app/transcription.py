@@ -192,7 +192,9 @@ async def transcribe_local_wav(wav_path: str, language: str) -> dict[str, Any]:
     }
 
 
-def _remove_file(path: str) -> None:
+def cleanup_file(path: str | None) -> None:
+    if not path:
+        return
     try:
         os.unlink(path)
     except OSError:
@@ -267,7 +269,7 @@ class LocalTranscriptionProvider(TranscriptionProvider):
                     )
                     chunk_result = await self._transcribe(chunk_path, request.language)
                 finally:
-                    _remove_file(chunk_path)
+                    cleanup_file(chunk_path)
             text = (chunk_result.get("text") or "").strip()
             if text:
                 chunk_texts.append(text)

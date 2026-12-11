@@ -27,6 +27,7 @@ from transcription import (
     MistralTranscriptionProvider,
     TranscriptionProvider,
     TranscriptionRequest,
+    cleanup_file,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -76,15 +77,6 @@ def normalize_audio(input_path: str, output_path: str) -> None:
     if result.returncode != 0:
         logger.error("ffmpeg stderr: %s", result.stderr)
         raise RuntimeError(f"ffmpeg failed: {result.stderr[-500:]}")
-
-
-def cleanup_file(path: str | None) -> None:
-    if not path:
-        return
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
 
 
 def parse_form_bool(value: str | None, default: bool = False) -> bool:

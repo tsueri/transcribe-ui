@@ -83,6 +83,27 @@ class TestOptionMapping:
         assert events == []
 
 
+    def test_emits_no_chunk_events_with_full_request_and_secondary_fallback(self) -> None:
+        events: list[Any] = []
+        operation = FakeOperation(
+            {"text": "x", "segments": []},
+            {"text": "x", "segments": [{"start": 0.0, "end": 1.0, "text": "x"}]},
+        )
+
+        result = transcribe(operation, TranscriptionRequest(
+            normalized_wav_path="/tmp/a.wav",
+            language="en",
+            timestamp_granularities=("word",),
+            want_subtitles=True,
+            diarize=False,
+            context_bias="Boston",
+        ), events.append)
+
+        assert len(operation.calls) == 2
+        assert result.subtitle_segments != []
+        assert events == []
+
+
 class TestResultMapping:
     def test_text_is_stripped_and_payload_language_wins(self) -> None:
         operation = FakeOperation({"text": "  Primary text  ", "language": "fr"})
