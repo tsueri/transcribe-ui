@@ -54,6 +54,24 @@ class TestNemotronJobs:
         assert main.NEMOTRON_JOB_QUEUE.qsize() == 1
         assert main.EXTERNAL_JOB_QUEUE.qsize() == 0
 
+    def test_created_job_records_and_serializes_transcription_kind(self, client: TestClient) -> None:
+        response = post_job(client, "nemotron")
+
+        assert response.status_code == 202
+        assert only_job()["kind"] == "transcribe"
+        job_id = response.json()["job_id"]
+        assert client.get(f"/api/jobs/{job_id}").json()["kind"] == "transcribe"
+
+    def test_legacy_record_without_kind_serializes_as_transcription(self, client: TestClient) -> None:
+        response = post_job(client, "nemotron")
+        job_id = response.json()["job_id"]
+        del only_job()["kind"]
+
+        payload = client.get(f"/api/jobs/{job_id}").json()
+
+        assert payload["kind"] == "transcribe"
+        assert "kind" not in only_job()
+
     def test_diarize_alone_requests_segment_timing(self, client: TestClient) -> None:
         post_job(client, "nemotron", diarize="true")
 

@@ -6,8 +6,9 @@ import subprocess
 import tempfile
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -144,6 +145,7 @@ def serialize_job(job_id: str) -> dict[str, Any]:
     effective_language = job.get("detected_language") or job["language"]
     return {
         "id": job_id,
+        "kind": job.get("kind", "transcribe"),
         "status": job["status"],
         "progress": job["progress"],
         "message": job["message"],
@@ -268,13 +270,13 @@ def queue_for_provider(provider: str) -> asyncio.Queue[str]:
 
 async def queue_worker(
     queue: asyncio.Queue[str],
-    providers: dict[str, TranscriptionProvider],
+    handler: Callable[[str], Awaitable[None]],
 ) -> None:
     while True:
         job_id = await queue.get()
         try:
             if job_id in JOBS:
-                await process_job(job_id, providers)
+                await handler(job_id)
         finally:
             queue.task_done()
 
@@ -301,8 +303,9 @@ async def job_ttl_cleanup() -> None:
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     global NEMOTRON_WORKER_TASK, EXTERNAL_WORKER_TASK
     providers = build_providers()
-    NEMOTRON_WORKER_TASK = asyncio.create_task(queue_worker(NEMOTRON_JOB_QUEUE, providers))
-    EXTERNAL_WORKER_TASK = asyncio.create_task(queue_worker(EXTERNAL_JOB_QUEUE, providers))
+    transcription_handler = partial(process_job, providers=providers)
+    NEMOTRON_WORKER_TASK = asyncio.create_task(queue_worker(NEMOTRON_JOB_QUEUE, transcription_handler))
+    EXTERNAL_WORKER_TASK = asyncio.create_task(queue_worker(EXTERNAL_JOB_QUEUE, transcription_handler))
     cleanup_task = asyncio.create_task(job_ttl_cleanup())
     worker_tasks = (NEMOTRON_WORKER_TASK, EXTERNAL_WORKER_TASK)
     try:
@@ -468,6 +471,7 @@ async def create_job(
     JOB_SEQ += 1
     job_id = str(uuid.uuid4())
     JOBS[job_id] = {
+        "kind": "transcribe",
         "status": "queued",
         "progress": 5,
         "message": "Queued",

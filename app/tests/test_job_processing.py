@@ -529,18 +529,16 @@ class TestProviderMappingPath:
         assert isinstance(providers["nemotron"], NemotronTranscriptionProvider)
         assert isinstance(providers["mistral"], MistralTranscriptionProvider)
 
-    def test_queue_worker_passes_its_mapping_to_job_processing(
-        self, normalized_paths: list[str], tmp_path: Path
-    ) -> None:
-        job = make_job(make_input(tmp_path), language="it")
-        main.JOBS["job-1"] = job
-        nemotron = FakeProvider(result=TranscriptionResult(text="ciao", language="it"))
+    def test_queue_worker_invokes_the_async_handler_for_existing_jobs(self) -> None:
+        main.JOBS["job-1"] = {"status": "queued"}
+        handled: list[str] = []
+
+        async def handler(job_id: str) -> None:
+            handled.append(job_id)
 
         async def scenario() -> None:
             queue: asyncio.Queue[str] = asyncio.Queue()
-            worker = asyncio.create_task(
-                main.queue_worker(queue, {"nemotron": nemotron, "mistral": FakeProvider()})
-            )
+            worker = asyncio.create_task(main.queue_worker(queue, handler))
             queue.put_nowait("missing-job")
             queue.put_nowait("job-1")
             await queue.join()
@@ -550,8 +548,7 @@ class TestProviderMappingPath:
 
         asyncio.run(scenario())
 
-        assert [request.language for request in nemotron.requests] == ["it"]
-        assert job["result_text"] == "ciao"
+        assert handled == ["job-1"]
 
     def test_lifespan_builds_the_mapping_once_and_feeds_every_worker(
         self,
