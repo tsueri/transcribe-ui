@@ -1,6 +1,6 @@
 # Transcribe UI
 
-A self-hosted web interface for queued transcription jobs with two providers:
+A self-hosted web interface for queued transcription and speech-synthesis jobs, with two transcription providers:
 - Self-hosted [Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B) served by [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) (see below)
 - External Mistral API model: `voxtral-small-transcribe-3` (Voxtral Small Transcribe 3)
 
@@ -14,6 +14,8 @@ A self-hosted web interface for queued transcription jobs with two providers:
 - Output formats TXT, SRT and VTT, diarization (speaker labels) and context bias
 - Word-level timestamps (Nemotron; Mistral only if the configured model supports them, see Notes)
 - Copy result and download as `.txt`, `.srt` and `.vtt`
+- Text-to-WAV speech synthesis through self-hosted Nemotron MagpieTTS, with static voice/language choices
+- Independent transcription and synthesis queues, inline audio playback and WAV downloads
 - Docker Compose deployment
 
 ## Quick Start
@@ -38,8 +40,11 @@ Open http://localhost:8080
 | `NEMOTRON_BASE_URL`       | _(none)_                     | Base URL of the Nemotron server, including `/v1` (e.g. `http://ai01.sp.internal:8080/v1`). Enables the Nemotron tab |
 | `NEMOTRON_API_KEY`        | _(none)_                     | Bearer key of the Nemotron server, if it requires one |
 | `NEMOTRON_TIMEOUT_SECONDS`| `1800`                       | Timeout for one Nemotron transcription request |
-| `MAX_QUEUED_JOBS`         | `10`                         | Maximum number of queued jobs before new submissions are rejected (HTTP 429) |
-| `JOB_TTL_SECONDS`         | `3600`                       | Time in seconds before completed/failed jobs are cleaned up |
+| `NEMOTRON_TTS_TIMEOUT_SECONDS` | `900`                   | Timeout for one Nemotron speech-synthesis request |
+| `SYNTHESIS_MAX_CHARS`     | `10000`                      | Maximum characters in one synthesis job |
+| `MAX_QUEUED_JOBS`         | `10`                         | Maximum queued transcription jobs before new transcription submissions are rejected (HTTP 429) |
+| `MAX_QUEUED_SYNTHESIS_JOBS` | `10`                       | Maximum queued synthesis jobs before new synthesis submissions are rejected (HTTP 429) |
+| `JOB_TTL_SECONDS`         | `3600`                       | Time in seconds before completed/failed jobs and their artifacts are cleaned up |
 
 Set variables in `.env` next to `docker-compose.yml`.
 
@@ -47,11 +52,14 @@ Set variables in `.env` next to `docker-compose.yml`.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET`  | `/` | Web UI |
+| `GET`  | `/` | Transcription web UI |
+| `GET`  | `/synthesize` | Speech-synthesis web UI |
 | `GET`  | `/jobs/{job_id}` | Job status and result page |
 | `GET`  | `/health` | App status, configured providers and Nemotron reachability |
 | `POST` | `/api/jobs` | Create a transcription job (`provider=nemotron\|mistral`; omitted: Nemotron if configured, else Mistral) |
-| `GET`  | `/api/jobs/{job_id}` | Get job status, progress, and result |
+| `POST` | `/api/synthesis/jobs` | Create a Nemotron synthesis job from `text`, `language`, and optional `voice` form fields |
+| `GET`  | `/api/jobs/{job_id}` | Get job status, progress, and kind-aware result metadata |
+| `GET`  | `/api/jobs/{job_id}/audio` | Serve a completed synthesis WAV inline; add `?download=1` for an attachment |
 
 ### Example curl
 
@@ -77,6 +85,15 @@ curl -X POST http://localhost:8080/api/jobs \
   -F "context_bias_enabled=true" \
   -F "context_bias=Chicago,Joplin,American Spirit" \
   -F "want_srt=true"
+
+# Self-hosted Nemotron speech synthesis (empty voice selects the server default)
+curl -X POST http://localhost:8080/api/synthesis/jobs \
+  -F "text=Hello world." \
+  -F "language=en-US" \
+  -F "voice=Aria"
+
+# Play inline at /api/jobs/<job-id>/audio, or download it:
+curl -OJ "http://localhost:8080/api/jobs/<job-id>/audio?download=1"
 ```
 
 ## Self-hosted Nemotron 3.5 Transcribe
@@ -88,7 +105,19 @@ NEMOTRON_BASE_URL=http://ai01.sp.internal:8080/v1
 NEMOTRON_API_KEY=<the server's bearer key>
 ```
 
-The server must be reachable from the app container (for example over NetBird). The model transcribes up to one hour per request, labels up to 8 speakers, accepts context terms as a prompt, and times every word. Recordings longer than 59 minutes are rejected for now.
+To enable both transcription and speech synthesis, load the ASR and MagpieTTS stacks on the same server:
+
+```bash
+nemo-speech serve \
+  --asr-model <decoder.gguf> \
+  --tts-model <magpie.gguf> \
+  --codec-model <nano-codec.gguf> \
+  --tokenizer-dir <dir>
+```
+
+Check `nemo-speech model list` for the model identifiers available on your server. Synthesis uses WAV output and does not require FFmpeg.
+
+The server must be reachable from the app container (for example over NetBird). The transcription model transcribes up to one hour per request, labels up to 8 speakers, accepts context terms as a prompt, and times every word. Recordings longer than 59 minutes are rejected for now.
 
 ## Notes
 
@@ -96,8 +125,8 @@ The server must be reachable from the app container (for example over NetBird). 
 - The external Mistral model can be used for public information.
 - Mistral: word-level timestamps and diarization cannot be combined (Nemotron can). The API reference lists `word` as a timestamp granularity, but the Voxtral Transcribe 3 models reject it. I verified this against the live API: `voxtral-small-transcribe-3` and `voxtral-mini-transcribe-3` answer HTTP 400 "Word-level segments are not enabled for this model", while `voxtral-mini-2602` and `voxtral-mini-latest` still return one segment per word. If the configured model cannot do word timestamps, the app rejects such a request at submission time (HTTP 400) and the UI hides the option.
 - Context bias accepts comma-separated names and terms (max 100, up to 100 characters each). Allowed characters are letters (including accented), numbers, spaces and `' . & + / -`. Spaces are kept.
-- Completed and failed jobs are automatically cleaned up after `JOB_TTL_SECONDS` (default 1 hour).
-- The job queue is capped at `MAX_QUEUED_JOBS` (default 10). Requests beyond that limit receive HTTP 429.
+- Completed and failed jobs are automatically cleaned up after `JOB_TTL_SECONDS` (default 1 hour); synthesized WAVs are deleted with their jobs.
+- Transcription and synthesis queues have independent caps: `MAX_QUEUED_JOBS` and `MAX_QUEUED_SYNTHESIS_JOBS` (both default 10). Requests beyond the applicable limit receive HTTP 429.
 - Only audio and video files are accepted: MP3, WAV, OGG, FLAC, M4A, AAC, OPUS, MP4, MKV, MOV, AVI, WEBM.
 
 ## Security

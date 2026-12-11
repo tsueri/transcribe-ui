@@ -4,13 +4,17 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Transcription Jobs — Transcribe UI</title>
-  <link rel="stylesheet" href="/static/style.css?v=12" />
+  <link rel="stylesheet" href="/static/style.css?v=17" />
 </head>
 <body>
   <div class="container">
     <header>
-      <h1>Transcription Job</h1>
+      <h1 id="job-mode-title">Transcription Job</h1>
       <p class="subtitle">You can leave this page and return later.</p>
+      <nav class="app-nav" aria-label="Primary">
+        <a href="/">Transcribe</a>
+        <a href="/synthesize">Synthesize</a>
+      </nav>
       <div id="server-status" class="status-badge checking">Checking server...</div>
     </header>
 
@@ -28,7 +32,7 @@
       <section id="error-section" class="card error-card hidden" aria-live="assertive">
         <h2>Error</h2>
         <p id="error-message"></p>
-        <a href="/" class="btn btn-secondary">Start New Job</a>
+        <a id="new-job-link" href="/" class="btn btn-secondary">Start New Job</a>
       </section>
 
       <section id="results-section" class="card results-card hidden" aria-live="polite">
@@ -60,6 +64,28 @@
         </div>
         <p id="subtitle-note" class="hint hidden"></p>
       </section>
+
+      <section id="synthesis-section" class="card results-card hidden" aria-live="polite">
+        <div class="results-header">
+          <h2>Speech Synthesis</h2>
+          <div class="results-meta">
+            <span id="synthesis-voice" class="meta-badge"></span>
+            <span id="synthesis-language" class="meta-badge"></span>
+            <span id="synthesis-duration" class="meta-badge"></span>
+            <span id="synthesis-sample-rate" class="meta-badge"></span>
+            <span id="synthesis-byte-size" class="meta-badge"></span>
+          </div>
+        </div>
+
+        <audio id="audio-player" class="audio-player" controls preload="metadata"></audio>
+        <div class="results-actions">
+          <a id="download-wav" class="btn btn-secondary">Download WAV</a>
+          <a href="/synthesize" class="btn btn-outline">New Synthesis</a>
+        </div>
+
+        <h3 class="preview-title">Source text preview</h3>
+        <pre id="synthesis-preview" class="synthesis-preview"></pre>
+      </section>
     </main>
 
     <footer>
@@ -67,6 +93,6 @@
     </footer>
   </div>
 
-  <script src="/static/jobs.js?v=14"></script>
+  <script src="/static/jobs.js?v=15"></script>
 </body>
 </html>

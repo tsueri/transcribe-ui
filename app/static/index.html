@@ -4,13 +4,17 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Transcribe UI</title>
-  <link rel="stylesheet" href="/static/style.css?v=16" />
+  <link rel="stylesheet" href="/static/style.css?v=17" />
 </head>
 <body>
   <div class="container">
     <header>
       <h1>Transcribe UI</h1>
       <p class="subtitle">Queued file transcription with self-hosted and external models</p>
+      <nav class="app-nav" aria-label="Primary">
+        <a href="/" aria-current="page">Transcribe</a>
+        <a href="/synthesize">Synthesize</a>
+      </nav>
       <div id="server-status" class="status-badge checking">Checking server...</div>
     </header>
 
