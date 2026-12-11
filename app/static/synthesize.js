@@ -15,6 +15,8 @@ const synthesizeSpinner = document.getElementById('synthesize-spinner');
 const errorSection = document.getElementById('error-section');
 const errorMessage = document.getElementById('error-message');
 const errorDismiss = document.getElementById('error-dismiss');
+const transcriptSourceMessage = document.getElementById('transcript-source-message');
+const transcriptSourceJobId = new URLSearchParams(window.location.search).get('from');
 
 let submitting = false;
 let synthesisAvailable = false;
@@ -116,6 +118,44 @@ async function loadCapabilities() {
   updateSubmitState();
 }
 
+function showTranscriptSourceMessage(message) {
+  transcriptSourceMessage.textContent = message;
+  transcriptSourceMessage.classList.remove('hidden');
+}
+
+function stripLineLeadingSpeakerLabels(text) {
+  return text.replace(/^[ \t]*speaker[_ -]?\d+:[ \t]*/gim, '');
+}
+
+async function loadTranscriptPrefill() {
+  if (!transcriptSourceJobId) return;
+
+  try {
+    const response = await fetch(`/api/jobs/${encodeURIComponent(transcriptSourceJobId)}`);
+    if (!response.ok) {
+      showTranscriptSourceMessage(response.status === 404
+        ? 'The source transcript is missing or has expired. You can still enter text to synthesize.'
+        : 'The source transcript could not be loaded. You can still enter text to synthesize.');
+      return;
+    }
+
+    const job = await response.json();
+    if (job.kind === 'synthesize') {
+      showTranscriptSourceMessage('The source job is not a transcription. You can still enter text to synthesize.');
+      return;
+    }
+    if (job.status !== 'completed') {
+      showTranscriptSourceMessage('The source transcription is not completed yet. You can still enter text to synthesize.');
+      return;
+    }
+
+    synthesisText.value = stripLineLeadingSpeakerLabels(job.result_text || '');
+    updateSubmitState();
+  } catch (_error) {
+    showTranscriptSourceMessage('The source transcript could not be loaded. You can still enter text to synthesize.');
+  }
+}
+
 synthesisText.addEventListener('input', () => {
   errorSection.classList.add('hidden');
   updateSubmitState();
@@ -184,3 +224,4 @@ synthesisForm.addEventListener('submit', async event => {
 
 updateSubmitState();
 loadCapabilities();
+loadTranscriptPrefill();

@@ -16,6 +16,7 @@ const resultsProvider = document.getElementById('results-provider');
 const resultsOptions = document.getElementById('results-options');
 const resultsGranularities = document.getElementById('results-granularities');
 const resultsSubtitleSource = document.getElementById('results-subtitle-source');
+const speakTranscript = document.getElementById('speak-transcript');
 const timestampsPanel = document.getElementById('timestamps-panel');
 const timestampsOutput = document.getElementById('timestamps-output');
 const copyBtn = document.getElementById('copy-btn');
@@ -41,6 +42,7 @@ let pollHandle = null;
 let elapsedHandle = null;
 let currentSubtitleSegments = [];
 let currentJob = null;
+let synthesisAvailable = false;
 
 function buildSegmentsFromWords(words) {
   const segments = [];
@@ -87,6 +89,8 @@ async function checkServerHealth() {
   try {
     const res = await fetch('/health');
     const data = await res.json();
+    synthesisAvailable = data.nemotron_tts_available === true;
+    updateSpeakTranscriptVisibility();
     if (data.nemotron_enabled) {
       setStatus(data.nemotron_reachable ? 'online' : 'offline', `Nemotron ${data.nemotron_reachable ? 'online' : 'offline'}`);
     } else if (data.mistral_api_enabled) {
@@ -95,8 +99,18 @@ async function checkServerHealth() {
       setStatus('offline', 'No provider configured');
     }
   } catch {
+    synthesisAvailable = false;
+    updateSpeakTranscriptVisibility();
     setStatus('offline', 'App unreachable');
   }
+}
+
+function updateSpeakTranscriptVisibility() {
+  const canSpeak = synthesisAvailable
+    && currentJob?.kind !== 'synthesize'
+    && currentJob?.status === 'completed';
+  speakTranscript.classList.toggle('hidden', !canSpeak);
+  if (canSpeak) speakTranscript.href = `/synthesize?from=${encodeURIComponent(currentJob.id)}`;
 }
 
 function setStatus(state, text) {
@@ -159,6 +173,7 @@ async function refreshJob() {
 
 function renderJob(job) {
   currentJob = job;
+  updateSpeakTranscriptVisibility();
   updateElapsedTime();
   if (job.kind === 'synthesize' && ['queued', 'processing'].includes(job.status)) {
     startElapsedTime();

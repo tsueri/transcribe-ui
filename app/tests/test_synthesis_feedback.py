@@ -23,11 +23,11 @@ def test_synthesis_form_supports_long_documents_and_explains_processing() -> Non
     assert "several minutes" in response.text
     assert "read locally in your browser" in response.text
     assert "only to your self-hosted Nemotron server" in response.text
-    assert "/static/synthesize.js?v=3" in response.text
+    assert "/static/synthesize.js?v=4" in response.text
 
 
 def test_synthesis_script_updates_validation_and_reads_text_files_locally() -> None:
-    response = TestClient(main.app).get("/static/synthesize.js?v=3")
+    response = TestClient(main.app).get("/static/synthesize.js?v=4")
 
     assert response.status_code == 200
     assert "synthesisText.addEventListener('input'" in response.text
@@ -53,9 +53,9 @@ def test_job_page_shows_queue_position_and_creation_based_elapsed_time() -> None
     assert page.status_code == 200
     assert 'id="queue-label"' in page.text
     assert 'id="elapsed-label"' in page.text
-    assert "/static/jobs.js?v=16" in page.text
+    assert "/static/jobs.js?v=17" in page.text
 
-    script = client.get("/static/jobs.js?v=16")
+    script = client.get("/static/jobs.js?v=17")
     assert script.status_code == 200
     assert "job.queue_position" in script.text
     assert "job.queue_name" in script.text
