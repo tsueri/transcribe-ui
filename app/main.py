@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 
 from transcription import (
     MISTRAL_API_BASE_URL,
+    MISTRAL_MODEL_ID,
     NEMOTRON_API_KEY,
     NEMOTRON_BASE_URL,
     VLLM_BASE_URL,
@@ -28,6 +29,7 @@ from transcription import (
     LocalTranscriptionProvider,
     MistralTranscriptionProvider,
     NemotronTranscriptionProvider,
+    mistral_model_supports_word_timestamps,
     TranscriptionProvider,
     TranscriptionRequest,
     cleanup_file,
@@ -365,6 +367,8 @@ async def health() -> dict[str, Any]:
         "vllm_reachable": vllm_ok,
         "vllm_url": VLLM_BASE_URL,
         "mistral_api_enabled": mistral_api_enabled(),
+        "mistral_model": MISTRAL_MODEL_ID,
+        "mistral_word_timestamps": mistral_model_supports_word_timestamps(MISTRAL_MODEL_ID),
         "nemotron_enabled": nemotron_enabled(),
         "nemotron_reachable": nemotron_ok,
         **({"nemotron_error": nemotron_error} if nemotron_error else {}),
@@ -416,6 +420,17 @@ async def create_job(
     configurable = provider in {"mistral", "nemotron"}
     word_timestamps_enabled = configurable and parse_form_bool(word_timestamps, default=False)
     diarize_enabled = configurable and parse_form_bool(diarize, default=False)
+    if (
+        provider == "mistral"
+        and word_timestamps_enabled
+        and not mistral_model_supports_word_timestamps(MISTRAL_MODEL_ID)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"The Mistral model '{MISTRAL_MODEL_ID}' does not support word-level "
+            "timestamps. Use the Nemotron provider, or set MISTRAL_MODEL_ID to "
+            "voxtral-mini-2602 (deprecated) for word timestamps from Mistral.",
+        )
     if provider == "mistral" and word_timestamps_enabled and diarize_enabled:
         # Mistral diarization needs segment timestamps; Nemotron supports both together.
         raise HTTPException(status_code=400, detail="word_timestamps and diarize cannot both be enabled.")

@@ -31,6 +31,7 @@ let selectedFile = null;
 let activeProvider = 'local';
 let mistralEnabled = false;
 let nemotronEnabled = false;
+let mistralWordTimestamps = false;
 
 const descriptions = {
   local: 'Local model can be used for confidential transcriptions.',
@@ -39,7 +40,7 @@ const descriptions = {
     + 'Audio stays on your own server (up to 59 minutes per file).',
   mistral:
     'External model can be used for public information. '
-    + 'Word-level timestamps and diarization cannot be used together.',
+    + 'Word-level timestamps and diarization cannot be used together.' + (mistralWordTimestamps ? '' : ' The configured Mistral model offers segment timestamps only.'),
 };
 
 function providerAvailable(provider) {
@@ -63,6 +64,7 @@ async function checkServerHealth() {
     const data = await res.json();
     mistralEnabled = !!data.mistral_api_enabled;
     nemotronEnabled = !!data.nemotron_enabled;
+    mistralWordTimestamps = !!data.mistral_word_timestamps;
     const parts = [`vLLM ${data.vllm_reachable ? 'online' : 'offline'}`];
     let allOnline = !!data.vllm_reachable;
     if (nemotronEnabled) {
@@ -94,7 +96,7 @@ function refreshProviderUi() {
   providerTabs.classList.toggle('hidden', !mistralEnabled && !nemotronEnabled);
 
   providerOptions.classList.toggle('hidden', activeProvider === 'local');
-  wordTimestampsRow.classList.remove('hidden');
+  wordTimestampsRow.classList.toggle('hidden', activeProvider === 'mistral' && !mistralWordTimestamps);
   providerDescription.textContent = descriptions[activeProvider];
   syncExclusiveToggles();
   syncContextBiasToggle();

@@ -78,13 +78,30 @@ class TestNemotronJobs:
 
 
 class TestMistralJobs:
-    def test_word_timestamps_are_passed_through_to_the_model(self, client: TestClient) -> None:
+    def test_word_timestamps_are_passed_through_for_a_model_that_supports_them(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(main, "MISTRAL_MODEL_ID", "voxtral-mini-2602")
+
         response = post_job(client, "mistral", word_timestamps="true", want_srt="true")
 
         assert response.status_code == 202
         assert only_job()["timestamp_granularities_effective"] == ["word"]
 
-    def test_word_timestamps_and_diarize_cannot_be_combined(self, client: TestClient) -> None:
+    def test_v3_model_rejects_word_timestamps_before_the_upload_is_queued(
+        self, client: TestClient
+    ) -> None:
+        response = post_job(client, "mistral", word_timestamps="true")
+
+        assert response.status_code == 400
+        assert "does not support word-level timestamps" in response.json()["detail"]
+        assert main.JOBS == {}
+
+    def test_word_timestamps_and_diarize_cannot_be_combined(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(main, "MISTRAL_MODEL_ID", "voxtral-mini-2602")
+
         response = post_job(client, "mistral", word_timestamps="true", diarize="true")
 
         assert response.status_code == 400
@@ -131,3 +148,4 @@ def test_health_reports_nemotron_configuration(
     assert data["nemotron_enabled"] is True
     assert data["nemotron_reachable"] is False
     assert data["mistral_api_enabled"] is True
+    assert data["mistral_word_timestamps"] is False

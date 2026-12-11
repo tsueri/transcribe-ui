@@ -28,6 +28,16 @@ LOCAL_CHUNK_SECONDS = int(os.environ.get("LOCAL_CHUNK_SECONDS", str(8 * 60)))
 LOCAL_CHUNK_OVERLAP_SECONDS = 5
 LOCAL_TRANSCRIBE_TIMEOUT_SECONDS = float(os.environ.get("LOCAL_TRANSCRIBE_TIMEOUT_SECONDS", "600"))
 
+def mistral_model_supports_word_timestamps(model_id: str) -> bool:
+    """Voxtral Transcribe 3 models reject word granularity with HTTP 400.
+
+    Verified against the live API: ``voxtral-small-transcribe-3`` and
+    ``voxtral-mini-transcribe-3`` answer "Word-level segments are not enabled for
+    this model", while ``voxtral-mini-2602`` still returns one segment per word.
+    """
+    return "transcribe-3" not in model_id.lower()
+
+
 # Self-hosted Nemotron 3.5 Transcribe served by NeMo-Speech.cpp (OpenAI-style API).
 NEMOTRON_BASE_URL = (os.environ.get("NEMOTRON_BASE_URL") or "").strip().rstrip("/")
 NEMOTRON_API_KEY = (os.environ.get("NEMOTRON_API_KEY") or "").strip()

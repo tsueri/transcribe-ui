@@ -26,6 +26,7 @@ from transcription import (
     build_chunk_ranges,
     cleanup_file,
     merge_chunk_texts,
+    mistral_model_supports_word_timestamps,
     wav_duration_seconds,
     _extract_subtitle_segments,
     _extract_word_timestamps,
@@ -488,3 +489,20 @@ class TestCleanupFile:
         assert Path(path).exists()
         cleanup_file(path)
         assert not Path(path).exists()
+
+
+# ── mistral_model_supports_word_timestamps ────────────────────────────────────
+
+
+class TestMistralWordTimestampSupport:
+    """Checked against the live API: v3 models answer HTTP 400 for word granularity."""
+
+    @pytest.mark.parametrize("model", [
+        "voxtral-small-transcribe-3", "voxtral-mini-transcribe-3", "voxtral-mini-transcribe-3-0",
+    ])
+    def test_transcribe_3_models_do_not_support_word_timestamps(self, model: str) -> None:
+        assert mistral_model_supports_word_timestamps(model) is False
+
+    @pytest.mark.parametrize("model", ["voxtral-mini-2602", "voxtral-mini-latest", "voxtral-mini-2507"])
+    def test_legacy_models_support_word_timestamps(self, model: str) -> None:
+        assert mistral_model_supports_word_timestamps(model) is True
