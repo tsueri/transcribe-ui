@@ -1,5 +1,6 @@
 """Unit tests for pure functions in main.py."""
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -99,7 +100,6 @@ class TestParseFormBool:
         assert parse_form_bool("  false  ") is False
 
 
-
 # ── ALLOWED_EXTENSIONS ────────────────────────────────────────────────────────
 
 
@@ -125,3 +125,27 @@ class TestAllowedExtensions:
     def test_accepts_all_video(self):
         for ext in (".mp4", ".mkv", ".mov", ".avi", ".webm"):
             assert ext in ALLOWED_EXTENSIONS
+
+
+# ── build_providers ──────────────────────────────────────────────────────────
+
+
+def test_mistral_provider_reads_api_key_at_call_time(monkeypatch):
+    import main
+    import transcription
+
+    keys = []
+
+    def fake_sync(*args):
+        keys.append(args[5])
+        return {"text": "ok"}
+
+    monkeypatch.setattr(transcription, "_transcribe_mistral_wav_sync", fake_sync)
+    monkeypatch.setattr(main, "MISTRAL_API_KEY", "")
+    provider = main.build_providers()["mistral"]
+    request = main.TranscriptionRequest("/tmp/a.wav", "en")
+
+    monkeypatch.setattr(main, "MISTRAL_API_KEY", "late-key")
+    asyncio.run(provider.transcribe(request))
+
+    assert keys == ["late-key"]

@@ -11,7 +11,7 @@ import time
 import wave
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import httpx
@@ -40,7 +40,7 @@ class TranscriptionRequest:
     context_bias: str | None = None
 
 
-@dataclass
+@dataclass(frozen=True)
 class TranscriptionResult:
     """The complete result returned by a Transcription Provider."""
 
@@ -48,6 +48,14 @@ class TranscriptionResult:
     language: str
     word_timestamps: list[dict[str, Any]] = field(default_factory=list)
     subtitle_segments: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class LocalChunkResult:
+    """The transcription of one local audio chunk."""
+
+    text: str
+    language: str | None = None
 
 
 @dataclass(frozen=True)
@@ -162,7 +170,7 @@ def merge_chunk_texts(parts: list[str]) -> str:
     return merged
 
 
-async def transcribe_local_wav(wav_path: str, language: str) -> dict[str, Any]:
+async def transcribe_local_wav(wav_path: str, language: str) -> LocalChunkResult:
     data = {
         "model": LOCAL_MODEL_ID,
         "temperature": "0.0",
@@ -185,11 +193,10 @@ async def transcribe_local_wav(wav_path: str, language: str) -> dict[str, Any]:
         raise RuntimeError(f"vLLM transcription failed: {detail}")
 
     payload = resp.json()
-    return {
-        "text": (payload.get("text") or "").strip(),
-        "language": payload.get("language") or language,
-        "word_timestamps": [],
-    }
+    return LocalChunkResult(
+        text=(payload.get("text") or "").strip(),
+        language=payload.get("language") or language,
+    )
 
 
 def cleanup_file(path: str | None) -> None:
@@ -202,7 +209,7 @@ def cleanup_file(path: str | None) -> None:
 
 
 LocalExtraction = Callable[[str, str, float, float], None]
-LocalTranscription = Callable[[str, str], Awaitable[dict[str, Any]]]
+LocalChunkTranscription = Callable[[str, str], Awaitable[LocalChunkResult]]
 
 
 class LocalTranscriptionProvider(TranscriptionProvider):
@@ -211,21 +218,21 @@ class LocalTranscriptionProvider(TranscriptionProvider):
     Long audio is split into overlapping chunks that are transcribed in order
     and merged. ``extract`` (blocking, run in the default executor) writes one
     chunk of the normalized WAV to a provider-owned temporary file;
-    ``transcribe`` (async) transcribes one WAV file. Both default to the
+    ``transcribe_chunk`` (async) transcribes one WAV file. Both default to the
     production implementations. ``duration`` reads the WAV length in seconds.
     """
 
     def __init__(
         self,
         extract: LocalExtraction | None = None,
-        transcribe: LocalTranscription | None = None,
+        transcribe_chunk: LocalChunkTranscription | None = None,
         *,
         duration: Callable[[str], float] | None = None,
         chunk_seconds: int = LOCAL_CHUNK_SECONDS,
         overlap_seconds: int = LOCAL_CHUNK_OVERLAP_SECONDS,
     ) -> None:
         self._extract = extract or extract_wav_chunk
-        self._transcribe = transcribe or transcribe_local_wav
+        self._transcribe_chunk = transcribe_chunk or transcribe_local_wav
         self._duration = duration or wav_duration_seconds
         self._chunk_seconds = chunk_seconds
         self._overlap_seconds = overlap_seconds
@@ -252,7 +259,7 @@ class LocalTranscriptionProvider(TranscriptionProvider):
         for idx, (start_s, end_s) in enumerate(chunk_ranges, start=1):
             emit(ChunkStarted(index=idx, total_chunks=total_chunks))
             if total_chunks == 1:
-                chunk_result = await self._transcribe(
+                chunk_result = await self._transcribe_chunk(
                     request.normalized_wav_path, request.language
                 )
             else:
@@ -267,14 +274,14 @@ class LocalTranscriptionProvider(TranscriptionProvider):
                         start_s,
                         end_s,
                     )
-                    chunk_result = await self._transcribe(chunk_path, request.language)
+                    chunk_result = await self._transcribe_chunk(chunk_path, request.language)
                 finally:
                     cleanup_file(chunk_path)
-            text = (chunk_result.get("text") or "").strip()
+            text = (chunk_result.text or "").strip()
             if text:
                 chunk_texts.append(text)
-            if not detected_language and chunk_result.get("language"):
-                detected_language = chunk_result.get("language")
+            if not detected_language and chunk_result.language:
+                detected_language = chunk_result.language
             emit(ChunkCompleted(index=idx, total_chunks=total_chunks))
 
         return TranscriptionResult(
@@ -290,14 +297,16 @@ class MistralTranscriptionProvider(TranscriptionProvider):
     """Mistral API provider.
 
     ``operation`` performs one blocking Mistral transcription call and returns
-    the raw payload. It defaults to the production SDK/direct-HTTP operation.
+    the raw payload. It defaults to the production SDK/direct-HTTP operation,
+    which reads ``api_key`` (a string, or a callable returning the current key)
+    on every call.
     """
 
     def __init__(
         self,
         operation: MistralOperation | None = None,
         *,
-        api_key: str = "",
+        api_key: str | Callable[[], str] = "",
         base_url: str = MISTRAL_API_BASE_URL,
     ) -> None:
         if operation is None:
@@ -314,7 +323,7 @@ class MistralTranscriptionProvider(TranscriptionProvider):
                     timestamp_granularities,
                     diarize,
                     context_bias,
-                    api_key,
+                    api_key() if callable(api_key) else api_key,
                     base_url,
                 )
         self._operation = operation
@@ -343,7 +352,7 @@ class MistralTranscriptionProvider(TranscriptionProvider):
                     ("segment",),
                     True,
                 )
-                result.subtitle_segments = segment_result.subtitle_segments
+                result = replace(result, subtitle_segments=segment_result.subtitle_segments)
             except Exception as fallback_exc:
                 logger.warning("Segment timestamp fallback failed: %s", fallback_exc)
         return result

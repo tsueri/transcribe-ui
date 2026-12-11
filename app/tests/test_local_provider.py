@@ -13,6 +13,7 @@ from transcription import (
     ChunkCompleted,
     ChunkingStarted,
     ChunkStarted,
+    LocalChunkResult,
     LocalTranscriptionProvider,
     TranscriptionRequest,
 )
@@ -35,13 +36,13 @@ def test_single_chunk_transcribes_caller_wav_directly_without_extraction(
     def unexpected_extract(*args: Any) -> None:
         raise AssertionError("single-chunk audio must not be extracted")
 
-    async def transcribe(wav_path: str, language: str) -> dict[str, Any]:
+    async def transcribe_chunk(wav_path: str, language: str) -> LocalChunkResult:
         calls.append((wav_path, language))
-        return {"text": "  hello world  ", "language": "en"}
+        return LocalChunkResult(text="  hello world  ", language="en")
 
     provider = LocalTranscriptionProvider(
         extract=unexpected_extract,
-        transcribe=transcribe,
+        transcribe_chunk=transcribe_chunk,
         duration=lambda path: 30.0,
         chunk_seconds=480,
     )
@@ -69,9 +70,9 @@ def test_multiple_chunks_extract_then_transcribe_in_order_with_typed_events(
     log: list[tuple[Any, ...]] = []
     chunk_paths: list[str] = []
     texts = iter([
-        {"text": "red green blue yellow orange", "language": ""},
-        {"text": "blue yellow orange purple pink", "language": "de"},
-        {"text": "orange purple pink black white", "language": "fr"},
+        LocalChunkResult(text="red green blue yellow orange", language=""),
+        LocalChunkResult(text="blue yellow orange purple pink", language="de"),
+        LocalChunkResult(text="orange purple pink black white", language="fr"),
     ])
 
     def extract(input_wav: str, output_wav: str, start_s: float, end_s: float) -> None:
@@ -79,14 +80,14 @@ def test_multiple_chunks_extract_then_transcribe_in_order_with_typed_events(
         chunk_paths.append(output_wav)
         Path(output_wav).write_bytes(b"chunk")
 
-    async def transcribe(wav_path: str, language: str) -> dict[str, Any]:
+    async def transcribe_chunk(wav_path: str, language: str) -> LocalChunkResult:
         log.append(("transcribe", wav_path, language))
         assert Path(wav_path).read_bytes() == b"chunk"
         return next(texts)
 
     provider = LocalTranscriptionProvider(
         extract=extract,
-        transcribe=transcribe,
+        transcribe_chunk=transcribe_chunk,
         duration=lambda path: 20.0,
         chunk_seconds=10,
         overlap_seconds=5,
@@ -128,16 +129,16 @@ def test_language_falls_back_to_requested_and_empty_chunks_are_dropped(
     wav = tmp_path / "normalized.wav"
     wav.write_bytes(b"normalized")
     texts = iter([
-        {"text": "   ", "language": None},
-        {"text": "only words here", "language": ""},
+        LocalChunkResult(text="   ", language=None),
+        LocalChunkResult(text="only words here", language=""),
     ])
 
-    async def transcribe(wav_path: str, language: str) -> dict[str, Any]:
+    async def transcribe_chunk(wav_path: str, language: str) -> LocalChunkResult:
         return next(texts)
 
     provider = LocalTranscriptionProvider(
         extract=lambda *args: Path(args[1]).write_bytes(b"c") and None,
-        transcribe=transcribe,
+        transcribe_chunk=transcribe_chunk,
         duration=lambda path: 12.0,
         chunk_seconds=10,
     )
@@ -160,16 +161,16 @@ def test_chunk_files_are_removed_and_wav_kept_when_a_chunk_fails(
         chunk_paths.append(output_wav)
         Path(output_wav).write_bytes(b"chunk")
 
-    async def transcribe(wav_path: str, language: str) -> dict[str, Any]:
+    async def transcribe_chunk(wav_path: str, language: str) -> LocalChunkResult:
         nonlocal calls
         calls += 1
         if calls == 2:
             raise RuntimeError("vLLM transcription failed: unavailable")
-        return {"text": "first", "language": "en"}
+        return LocalChunkResult(text="first", language="en")
 
     provider = LocalTranscriptionProvider(
         extract=extract,
-        transcribe=transcribe,
+        transcribe_chunk=transcribe_chunk,
         duration=lambda path: 15.0,
         chunk_seconds=10,
     )
@@ -199,12 +200,12 @@ def test_chunk_file_is_removed_when_extraction_fails(tmp_path: Path) -> None:
         chunk_paths.append(output_wav)
         raise RuntimeError("ffmpeg chunk split failed")
 
-    async def transcribe(wav_path: str, language: str) -> dict[str, Any]:
+    async def transcribe_chunk(wav_path: str, language: str) -> LocalChunkResult:
         raise AssertionError("must not transcribe after failed extraction")
 
     provider = LocalTranscriptionProvider(
         extract=extract,
-        transcribe=transcribe,
+        transcribe_chunk=transcribe_chunk,
         duration=lambda path: 15.0,
         chunk_seconds=10,
     )
@@ -222,11 +223,11 @@ def test_transcribe_works_without_a_progress_callback(tmp_path: Path) -> None:
     wav = tmp_path / "normalized.wav"
     wav.write_bytes(b"normalized")
 
-    async def transcribe(wav_path: str, language: str) -> dict[str, Any]:
-        return {"text": "ok", "language": "en"}
+    async def transcribe_chunk(wav_path: str, language: str) -> LocalChunkResult:
+        return LocalChunkResult(text="ok", language="en")
 
     provider = LocalTranscriptionProvider(
-        transcribe=transcribe, duration=lambda path: 0.0
+        transcribe_chunk=transcribe_chunk, duration=lambda path: 0.0
     )
     request = TranscriptionRequest(normalized_wav_path=str(wav), language="auto")
 
@@ -238,12 +239,12 @@ def test_mistral_only_request_options_are_ignored(tmp_path: Path) -> None:
     wav.write_bytes(b"normalized")
     calls: list[tuple[str, str]] = []
 
-    async def transcribe(wav_path: str, language: str) -> dict[str, Any]:
+    async def transcribe_chunk(wav_path: str, language: str) -> LocalChunkResult:
         calls.append((wav_path, language))
-        return {"text": "hello", "language": "en"}
+        return LocalChunkResult(text="hello", language="en")
 
     provider = LocalTranscriptionProvider(
-        transcribe=transcribe, duration=lambda path: 30.0, chunk_seconds=480
+        transcribe_chunk=transcribe_chunk, duration=lambda path: 30.0, chunk_seconds=480
     )
     request = TranscriptionRequest(
         normalized_wav_path=str(wav),
