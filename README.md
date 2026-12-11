@@ -96,6 +96,9 @@ curl -X POST http://localhost:8080/api/synthesis/jobs \
   -F "language=en-US" \
   -F "voice=Aria"
 
+# The 202 response includes status_url; poll it until the job is completed:
+curl http://localhost:8080/api/jobs/<job-id>
+
 # Play inline at /api/jobs/<job-id>/audio, or download it:
 curl -OJ "http://localhost:8080/api/jobs/<job-id>/audio?download=1"
 ```
@@ -122,6 +125,16 @@ nemo-speech serve \
 Check `nemo-speech model list` for the model identifiers available on your server. The app discovers the speech-capable inventory entry and caches its voice/language choices for 60 seconds. If discovery fails, the capabilities API reports synthesis as unavailable with static fallback choices; unknown choices are validated locally only after successful discovery. Voice values are names, never numeric speaker indices. Synthesis uses WAV output and does not require FFmpeg.
 
 The server must be reachable from the app container (for example over NetBird). The transcription model transcribes up to one hour per request, labels up to 8 speakers, accepts context terms as a prompt, and times every word. Recordings longer than 59 minutes are rejected for now.
+
+### Synthesis operations
+
+Synthesis jobs return HTTP 202 and enter the independent `nemotron-tts` queue. One app worker processes that queue, so additional jobs wait rather than overloading the speech server. Transcription and synthesis submissions do not consume each other's queue allowance, although the shared NeMo-Speech.cpp server can still serialize or otherwise slow the underlying ASR and TTS work.
+
+A running job moves from `queued` to `processing` (`Synthesizing with Nemotron`) and then to `completed` or `failed`. The job page includes elapsed queue and processing time because the speech server buffers the entire response; there is no streaming or incremental audio progress. Long requests can take several minutes. The provider writes a temporary WAV directly from the server response and records its duration, sample rate and byte size. Failed or interrupted jobs remove partial output. FFmpeg is used only to normalize transcription input, not to synthesize or serve WAV audio.
+
+Completed jobs expose the same WAV at `/api/jobs/{job_id}/audio` for inline playback and at `/api/jobs/{job_id}/audio?download=1` for an attachment named `speech-<job-id-prefix>.wav`. Unknown jobs, transcription jobs, unfinished jobs and missing audio files all return HTTP 404 from this route. Job status responses contain only a short source-text preview, never the full synthesis input.
+
+Terminal jobs expire when their age exceeds `JOB_TTL_SECONDS`; the periodic cleanup removes their job records and synthesized WAVs. Queued and processing jobs are not expired. Because jobs and queue state are in memory, restarting the app abandons existing job URLs, so let active work finish before a restart and deploy with enough temporary-disk capacity for retained audio. A maximum-length job produced roughly 27–32 MB in live checks, and queued plus retained jobs can therefore require hundreds of megabytes. Check `/health` for `nemotron_tts_available` and `nemotron_tts_model`, and `/api/synthesis/capabilities` for the discovered voice/language inventory and effective character limit after changing models or settings; capability discovery is cached for 60 seconds.
 
 ## Notes
 
