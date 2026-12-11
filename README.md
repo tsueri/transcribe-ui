@@ -42,6 +42,7 @@ docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build
 
 | Variable                           | Default | Description |
 |------------------------------------|---------|-------------|
+| `APP_PORT` | `8080` | Host port for the web UI |
 | `VLLM_DEVICE`                      | `cpu`   | Build target for vLLM image (`cpu` or `gpu`) |
 | `HF_TOKEN`                         | _(none)_ | Optional HuggingFace token |
 | `MISTRAL_API_KEY`                  | _(none)_ | Enables external Mistral API transcription tab |
