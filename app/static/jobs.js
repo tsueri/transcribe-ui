@@ -3,6 +3,7 @@
 const progressBar = document.getElementById('progress-bar');
 const progressLabel = document.getElementById('progress-label');
 const queueLabel = document.getElementById('queue-label');
+const elapsedLabel = document.getElementById('elapsed-label');
 const progressGranularities = document.getElementById('progress-granularities');
 const jobTitle = document.getElementById('job-title');
 const errorSection = document.getElementById('error-section');
@@ -15,6 +16,7 @@ const resultsProvider = document.getElementById('results-provider');
 const resultsOptions = document.getElementById('results-options');
 const resultsGranularities = document.getElementById('results-granularities');
 const resultsSubtitleSource = document.getElementById('results-subtitle-source');
+const speakTranscript = document.getElementById('speak-transcript');
 const timestampsPanel = document.getElementById('timestamps-panel');
 const timestampsOutput = document.getElementById('timestamps-output');
 const copyBtn = document.getElementById('copy-btn');
@@ -23,11 +25,24 @@ const downloadSrt = document.getElementById('download-srt');
 const downloadVtt = document.getElementById('download-vtt');
 const subtitleNote = document.getElementById('subtitle-note');
 const serverStatus = document.getElementById('server-status');
+const jobModeTitle = document.getElementById('job-mode-title');
+const newJobLink = document.getElementById('new-job-link');
+const synthesisSection = document.getElementById('synthesis-section');
+const audioPlayer = document.getElementById('audio-player');
+const downloadWav = document.getElementById('download-wav');
+const synthesisPreview = document.getElementById('synthesis-preview');
+const synthesisVoice = document.getElementById('synthesis-voice');
+const synthesisLanguage = document.getElementById('synthesis-language');
+const synthesisDuration = document.getElementById('synthesis-duration');
+const synthesisSampleRate = document.getElementById('synthesis-sample-rate');
+const synthesisByteSize = document.getElementById('synthesis-byte-size');
 
 const jobId = window.location.pathname.split('/').filter(Boolean).pop();
 let pollHandle = null;
+let elapsedHandle = null;
 let currentSubtitleSegments = [];
 let currentJob = null;
+let synthesisAvailable = false;
 
 function buildSegmentsFromWords(words) {
   const segments = [];
@@ -74,6 +89,8 @@ async function checkServerHealth() {
   try {
     const res = await fetch('/health');
     const data = await res.json();
+    synthesisAvailable = data.nemotron_tts_available === true;
+    updateSpeakTranscriptVisibility();
     if (data.nemotron_enabled) {
       setStatus(data.nemotron_reachable ? 'online' : 'offline', `Nemotron ${data.nemotron_reachable ? 'online' : 'offline'}`);
     } else if (data.mistral_api_enabled) {
@@ -82,13 +99,60 @@ async function checkServerHealth() {
       setStatus('offline', 'No provider configured');
     }
   } catch {
+    synthesisAvailable = false;
+    updateSpeakTranscriptVisibility();
     setStatus('offline', 'App unreachable');
   }
+}
+
+function updateSpeakTranscriptVisibility() {
+  const canSpeak = synthesisAvailable
+    && currentJob?.kind !== 'synthesize'
+    && currentJob?.status === 'completed';
+  speakTranscript.classList.toggle('hidden', !canSpeak);
+  if (canSpeak) speakTranscript.href = `/synthesize?from=${encodeURIComponent(currentJob.id)}`;
 }
 
 function setStatus(state, text) {
   serverStatus.className = `status-badge ${state}`;
   serverStatus.textContent = text;
+}
+
+function formatElapsedTime(totalSeconds) {
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) return `${hours}h ${pad2(minutes)}m ${pad2(seconds)}s`;
+  if (minutes > 0) return `${minutes}m ${pad2(seconds)}s`;
+  return `${seconds}s`;
+}
+
+function stopElapsedTime() {
+  if (elapsedHandle) {
+    clearInterval(elapsedHandle);
+    elapsedHandle = null;
+  }
+  elapsedLabel.classList.add('hidden');
+  elapsedLabel.textContent = '';
+}
+
+function updateElapsedTime() {
+  const activeSynthesis = currentJob?.kind === 'synthesize'
+    && ['queued', 'processing'].includes(currentJob.status);
+  const createdAt = activeSynthesis ? Number(currentJob.created_at) : NaN;
+  if (!Number.isFinite(createdAt) || createdAt <= 0) {
+    stopElapsedTime();
+    return;
+  }
+
+  const elapsedSeconds = Math.max(0, Math.floor(Date.now() / 1000 - createdAt));
+  elapsedLabel.textContent = `Elapsed: ${formatElapsedTime(elapsedSeconds)} (includes queue time)`;
+  elapsedLabel.classList.remove('hidden');
+}
+
+function startElapsedTime() {
+  if (elapsedHandle) return;
+  elapsedHandle = setInterval(updateElapsedTime, 1000);
 }
 
 async function refreshJob() {
@@ -103,11 +167,22 @@ async function refreshJob() {
   } catch (e) {
     showError(e.message || 'Failed to load job.');
     stopPolling();
+    stopElapsedTime();
   }
 }
 
 function renderJob(job) {
   currentJob = job;
+  updateSpeakTranscriptVisibility();
+  updateElapsedTime();
+  if (job.kind === 'synthesize' && ['queued', 'processing'].includes(job.status)) {
+    startElapsedTime();
+  }
+  const isSynthesis = job.kind === 'synthesize';
+  jobModeTitle.textContent = isSynthesis ? 'Synthesis Job' : 'Transcription Job';
+  newJobLink.href = isSynthesis ? '/synthesize' : '/';
+  synthesisSection.classList.add('hidden');
+  if (isSynthesis) resultsSection.classList.add('hidden');
   jobTitle.textContent = `Job ${job.id}`;
   progressBar.style.width = `${Math.max(0, Math.min(100, job.progress || 0))}%`;
   const chunkProgress = job.chunk_progress || {};
@@ -120,7 +195,7 @@ function renderJob(job) {
   const granularities = Array.isArray(job.request_timestamp_granularities)
     ? job.request_timestamp_granularities
     : [];
-  progressGranularities.classList.remove('hidden');
+  progressGranularities.classList.toggle('hidden', isSynthesis);
   progressGranularities.textContent = `timestamp_granularities: [${granularities.join(', ')}]`;
 
 
@@ -134,6 +209,12 @@ function renderJob(job) {
   }
 
   if (job.status === 'completed') {
+    if (isSynthesis) {
+      renderSynthesisResult(job);
+      errorSection.classList.add('hidden');
+      stopPolling();
+      return;
+    }
     const options = job.options || {};
 
     resultsText.value = job.result_text || '';
@@ -202,6 +283,33 @@ function renderJob(job) {
     showError(job.error || 'Job failed.');
     stopPolling();
   }
+}
+
+function renderSynthesisResult(job) {
+  const synthesis = job.synthesis || {};
+  const audioUrl = synthesis.audio_url || `/api/jobs/${jobId}/audio`;
+  audioPlayer.src = audioUrl;
+  downloadWav.href = `${audioUrl}?download=1`;
+  synthesisPreview.textContent = job.text_preview || '';
+  synthesisVoice.textContent = `voice: ${synthesis.voice || 'Default'}`;
+  synthesisLanguage.textContent = `language: ${job.language || 'en-US'}`;
+  synthesisDuration.textContent = `duration: ${formatDuration(synthesis.duration_seconds)}`;
+  synthesisSampleRate.textContent = `sample rate: ${synthesis.sample_rate ?? '?'} Hz`;
+  synthesisByteSize.textContent = `size: ${formatBytes(synthesis.byte_size)}`;
+  resultsSection.classList.add('hidden');
+  synthesisSection.classList.remove('hidden');
+}
+
+function formatDuration(seconds) {
+  return Number.isFinite(Number(seconds)) ? `${Number(seconds).toFixed(2)} s` : '?';
+}
+
+function formatBytes(bytes) {
+  const value = Number(bytes);
+  if (!Number.isFinite(value)) return '?';
+  if (value < 1024) return `${value} B`;
+  if (value < 1048576) return `${(value / 1024).toFixed(1)} KB`;
+  return `${(value / 1048576).toFixed(1)} MB`;
 }
 
 function showError(msg) {

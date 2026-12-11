@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Synthesize — Transcribe UI</title>
+  <link rel="stylesheet" href="/static/style.css?v=17" />
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Transcribe UI</h1>
+      <p class="subtitle">Turn text into speech on your self-hosted Nemotron server</p>
+      <nav class="app-nav" aria-label="Primary">
+        <a href="/">Transcribe</a>
+        <a href="/synthesize" aria-current="page">Synthesize</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="card">
+        <h2>Text To Speech</h2>
+        <p id="synthesis-availability" class="status-badge checking" role="status">
+          Checking speech synthesis availability...
+        </p>
+        <p id="synthesis-unavailable" class="hint hidden">
+          Speech synthesis is unavailable. Load a speech model on the Nemotron server;
+          this is a server configuration issue, not a problem with your text.
+        </p>
+        <p id="transcript-source-message" class="hint hidden" role="status"></p>
+        <form id="synthesis-form">
+          <label for="synthesis-text" class="label">Text</label>
+          <textarea
+            id="synthesis-text"
+            class="synthesis-textarea"
+            name="text"
+            placeholder="Enter the text you want to hear..."
+            required
+            autofocus
+          ></textarea>
+          <p id="synthesis-char-counter" class="hint" role="status" aria-live="polite">
+            0 / … characters
+          </p>
+          <p id="synthesis-validation" class="hint" role="status"></p>
+
+          <div class="options-row">
+            <label for="synthesis-file" class="label">Load Text File</label>
+            <input id="synthesis-file" type="file" accept=".txt,.md" />
+          </div>
+          <p class="hint">
+            Text files are read locally in your browser. Your text is sent
+            only to your self-hosted Nemotron server when you submit.
+          </p>
+          <p class="hint">Punctuation and capitalization improve speech quality.</p>
+          <p class="hint">Long text can take several minutes to synthesize.</p>
+
+          <div class="options-row">
+            <label for="synthesis-language" class="label">Language</label>
+            <select id="synthesis-language" class="select" name="language" disabled>
+              <option value="en-US" selected>en-US</option>
+            </select>
+          </div>
+
+          <div class="options-row">
+            <label for="synthesis-voice" class="label">Voice</label>
+            <select id="synthesis-voice" class="select" name="voice" disabled>
+              <option value="" selected>Default</option>
+            </select>
+          </div>
+
+          <button id="synthesize-btn" class="btn btn-primary" type="submit" disabled>
+            <span id="synthesize-btn-text">Synthesize</span>
+            <span id="synthesize-spinner" class="spinner hidden" aria-hidden="true"></span>
+          </button>
+        </form>
+      </section>
+
+      <section id="error-section" class="card error-card hidden" aria-live="assertive">
+        <h2>Error</h2>
+        <p id="error-message"></p>
+        <button id="error-dismiss" class="btn btn-secondary" type="button">Dismiss</button>
+      </section>
+    </main>
+
+    <footer>
+      <p><a href="https://github.com/tsueri/transcribe-ui" target="_blank" rel="noopener">transcribe-ui</a> - MIT License</p>
+    </footer>
+  </div>
+
+  <script src="/static/synthesize.js?v=5"></script>
+</body>
+</html>

@@ -6,16 +6,30 @@ import subprocess
 import tempfile
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import Any
 
-import httpx
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from synthesis import (
+    NEMOTRON_TTS_TIMEOUT_SECONDS,
+    SYNTHESIS_MAX_CHARS,
+    NemotronSynthesisProvider,
+    SynthesisCapabilities,
+    SynthesisProvider,
+    SynthesisRequest,
+    SynthesisValidationError,
+    capabilities_from_inventory_response,
+    fallback_synthesis_capabilities,
+    normalize_synthesis_input,
+    request_model_inventory,
+)
 from transcription import (
     MISTRAL_API_BASE_URL,
     MISTRAL_MODEL_ID,
@@ -42,7 +56,9 @@ ALLOWED_LANGUAGES = {"auto", "en", "es", "fr", "de", "it", "pt", "nl", "hi"}
 ALLOWED_PROVIDERS = {"nemotron", "mistral"}
 
 MAX_QUEUED_JOBS = int(os.environ.get("MAX_QUEUED_JOBS", "10"))
+MAX_QUEUED_SYNTHESIS_JOBS = int(os.environ.get("MAX_QUEUED_SYNTHESIS_JOBS", "10"))
 JOB_TTL_SECONDS = int(os.environ.get("JOB_TTL_SECONDS", "3600"))
+SYNTHESIS_PROVIDERS = {"nemotron"}
 
 ALLOWED_EXTENSIONS = {
     ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".opus",
@@ -51,10 +67,33 @@ ALLOWED_EXTENSIONS = {
 
 NEMOTRON_JOB_QUEUE: asyncio.Queue[str] = asyncio.Queue()
 EXTERNAL_JOB_QUEUE: asyncio.Queue[str] = asyncio.Queue()
+SYNTHESIS_JOB_QUEUE: asyncio.Queue[str] = asyncio.Queue()
 JOBS: dict[str, dict[str, Any]] = {}
 NEMOTRON_WORKER_TASK: asyncio.Task | None = None
 EXTERNAL_WORKER_TASK: asyncio.Task | None = None
+SYNTHESIS_WORKER_TASK: asyncio.Task | None = None
 JOB_SEQ = 0
+SYNTHESIS_CAPABILITIES_CACHE_SECONDS = 60.0
+SYNTHESIS_CAPABILITIES_CACHE: SynthesisCapabilities | None = None
+SYNTHESIS_CAPABILITIES_CACHE_TIME = 0.0
+SYNTHESIS_CAPABILITIES_LOCK = asyncio.Lock()
+
+
+class JobKind(StrEnum):
+    TRANSCRIBE = "transcribe"
+    SYNTHESIZE = "synthesize"
+
+
+def job_kind(job: dict[str, Any]) -> JobKind:
+    """Return a job's kind; records created before kinds existed are transcriptions."""
+    return JobKind(job.get("kind", JobKind.TRANSCRIBE))
+
+
+def queued_job_count(kind: JobKind) -> int:
+    return sum(
+        1 for job in JOBS.values()
+        if job["status"] == "queued" and job_kind(job) == kind
+    )
 
 
 def mistral_api_enabled() -> bool:
@@ -127,10 +166,13 @@ def queue_position(job_id: str) -> int | None:
     if not job or job["status"] != "queued":
         return None
     provider = job.get("provider")
+    kind = job_kind(job)
     pending = [
         jid
         for jid in JOBS
-        if JOBS[jid]["status"] == "queued" and JOBS[jid].get("provider") == provider
+        if JOBS[jid]["status"] == "queued"
+        and job_kind(JOBS[jid]) == kind
+        and JOBS[jid].get("provider") == provider
     ]
     pending.sort(key=lambda jid: JOBS[jid]["created_seq"])
     for idx, jid in enumerate(pending, start=1):
@@ -141,19 +183,37 @@ def queue_position(job_id: str) -> int | None:
 
 def serialize_job(job_id: str) -> dict[str, Any]:
     job = JOBS[job_id]
-    effective_language = job.get("detected_language") or job["language"]
-    return {
+    kind = job_kind(job)
+    payload = {
         "id": job_id,
+        "kind": kind.value,
         "status": job["status"],
         "progress": job["progress"],
         "message": job["message"],
         "filename": job["filename"],
         "provider": job["provider"],
-        "queue_name": job["provider"],
-        "language": effective_language,
-        "result_text": job.get("result_text"),
+        "queue_name": "nemotron-tts" if kind == JobKind.SYNTHESIZE else job["provider"],
+        "language": job.get("detected_language") or job["language"],
         "error": job.get("error"),
         "queue_position": queue_position(job_id),
+        "created_at": job.get("created_at"),
+    }
+    if kind == JobKind.SYNTHESIZE:
+        payload.update({
+            "text_preview": job.get("text_preview") or "",
+            "text_chars": int(job.get("text_chars") or 0),
+            "synthesis": {
+                "voice": job.get("voice") or "",
+                "audio_url": f"/api/jobs/{job_id}/audio",
+                "duration_seconds": job.get("audio_duration_seconds"),
+                "sample_rate": job.get("audio_sample_rate"),
+                "byte_size": job.get("audio_byte_size"),
+                "content_type": job.get("audio_content_type") or "audio/wav",
+            },
+        })
+        return payload
+    payload.update({
+        "result_text": job.get("result_text"),
         "options": {
             "word_timestamps": bool(job.get("word_timestamps")),
             "diarize": bool(job.get("diarize")),
@@ -174,7 +234,8 @@ def serialize_job(job_id: str) -> dict[str, Any]:
         "subtitle_segments": job.get("subtitle_segments") or [],
         "can_export_srt": bool(job.get("want_srt")) and bool(job.get("subtitle_segments")),
         "can_export_vtt": bool(job.get("want_vtt")) and bool(job.get("subtitle_segments")),
-    }
+    })
+    return payload
 
 
 TRANSCRIPTION_PROGRESS_BASE = 65
@@ -209,6 +270,49 @@ def build_providers() -> dict[str, TranscriptionProvider]:
         ),
         "nemotron": NemotronTranscriptionProvider(),
     }
+
+
+def build_synthesis_providers() -> dict[str, SynthesisProvider]:
+    """Construct the production synthesis provider mapping."""
+    return {
+        "nemotron": NemotronSynthesisProvider(
+            base_url=lambda: NEMOTRON_BASE_URL,
+            api_key=lambda: NEMOTRON_API_KEY,
+            timeout=NEMOTRON_TTS_TIMEOUT_SECONDS,
+            max_chars=SYNTHESIS_MAX_CHARS,
+        ),
+    }
+
+
+async def discover_synthesis_capabilities() -> SynthesisCapabilities:
+    if not nemotron_enabled():
+        return fallback_synthesis_capabilities(SYNTHESIS_MAX_CHARS)
+    return await build_synthesis_providers()["nemotron"].capabilities()
+
+
+async def get_synthesis_capabilities() -> SynthesisCapabilities:
+    """Return briefly cached model capabilities, including discovery failures."""
+    global SYNTHESIS_CAPABILITIES_CACHE, SYNTHESIS_CAPABILITIES_CACHE_TIME
+    now = time.monotonic()
+    if (
+        SYNTHESIS_CAPABILITIES_CACHE is not None
+        and now - SYNTHESIS_CAPABILITIES_CACHE_TIME < SYNTHESIS_CAPABILITIES_CACHE_SECONDS
+    ):
+        return SYNTHESIS_CAPABILITIES_CACHE
+    async with SYNTHESIS_CAPABILITIES_LOCK:
+        now = time.monotonic()
+        if (
+            SYNTHESIS_CAPABILITIES_CACHE is not None
+            and now - SYNTHESIS_CAPABILITIES_CACHE_TIME < SYNTHESIS_CAPABILITIES_CACHE_SECONDS
+        ):
+            return SYNTHESIS_CAPABILITIES_CACHE
+        try:
+            capabilities = await discover_synthesis_capabilities()
+        except Exception:
+            capabilities = fallback_synthesis_capabilities(SYNTHESIS_MAX_CHARS)
+        SYNTHESIS_CAPABILITIES_CACHE = capabilities
+        SYNTHESIS_CAPABILITIES_CACHE_TIME = now
+        return capabilities
 
 
 async def process_job(job_id: str, providers: dict[str, TranscriptionProvider]) -> None:
@@ -260,6 +364,41 @@ async def process_job(job_id: str, providers: dict[str, TranscriptionProvider]) 
         job["input_path"] = None
 
 
+async def process_synthesis_job(
+    job_id: str,
+    providers: dict[str, SynthesisProvider],
+) -> None:
+    job = JOBS[job_id]
+    output_fd, output_path = tempfile.mkstemp(suffix=".wav")
+    os.close(output_fd)
+    job["audio_path"] = output_path
+    try:
+        job["status"] = "processing"
+        job["progress"] = 30
+        job["message"] = "Synthesizing with Nemotron"
+        result = await providers[job["provider"]].synthesize(SynthesisRequest(
+            text=job["text"],
+            language=job["language"],
+            voice=job["voice"],
+            output_wav_path=output_path,
+        ))
+        job["audio_duration_seconds"] = result.duration_seconds
+        job["audio_sample_rate"] = result.sample_rate
+        job["audio_byte_size"] = result.byte_size
+        job["status"] = "completed"
+        job["progress"] = 100
+        job["message"] = "Completed"
+    except Exception as exc:
+        job["status"] = "failed"
+        job["progress"] = 100
+        job["message"] = "Failed"
+        job["error"] = str(exc).strip() or repr(exc)
+        logger.exception("Job %s failed during synthesis", job_id)
+    finally:
+        if job["status"] != "completed":
+            cleanup_file(output_path)
+
+
 def queue_for_provider(provider: str) -> asyncio.Queue[str]:
     if provider == "mistral":
         return EXTERNAL_JOB_QUEUE
@@ -268,13 +407,13 @@ def queue_for_provider(provider: str) -> asyncio.Queue[str]:
 
 async def queue_worker(
     queue: asyncio.Queue[str],
-    providers: dict[str, TranscriptionProvider],
+    handler: Callable[[str], Awaitable[None]],
 ) -> None:
     while True:
         job_id = await queue.get()
         try:
             if job_id in JOBS:
-                await process_job(job_id, providers)
+                await handler(job_id)
         finally:
             queue.task_done()
 
@@ -294,17 +433,22 @@ async def job_ttl_cleanup() -> None:
             job = JOBS.pop(jid, None)
             if job:
                 cleanup_file(job.get("input_path"))
+                cleanup_file(job.get("audio_path"))
                 logger.info("Evicted expired job %s", jid)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    global NEMOTRON_WORKER_TASK, EXTERNAL_WORKER_TASK
+    global NEMOTRON_WORKER_TASK, EXTERNAL_WORKER_TASK, SYNTHESIS_WORKER_TASK
     providers = build_providers()
-    NEMOTRON_WORKER_TASK = asyncio.create_task(queue_worker(NEMOTRON_JOB_QUEUE, providers))
-    EXTERNAL_WORKER_TASK = asyncio.create_task(queue_worker(EXTERNAL_JOB_QUEUE, providers))
+    synthesis_providers = build_synthesis_providers()
+    transcription_handler = partial(process_job, providers=providers)
+    synthesis_handler = partial(process_synthesis_job, providers=synthesis_providers)
+    NEMOTRON_WORKER_TASK = asyncio.create_task(queue_worker(NEMOTRON_JOB_QUEUE, transcription_handler))
+    EXTERNAL_WORKER_TASK = asyncio.create_task(queue_worker(EXTERNAL_JOB_QUEUE, transcription_handler))
+    SYNTHESIS_WORKER_TASK = asyncio.create_task(queue_worker(SYNTHESIS_JOB_QUEUE, synthesis_handler))
     cleanup_task = asyncio.create_task(job_ttl_cleanup())
-    worker_tasks = (NEMOTRON_WORKER_TASK, EXTERNAL_WORKER_TASK)
+    worker_tasks = (NEMOTRON_WORKER_TASK, EXTERNAL_WORKER_TASK, SYNTHESIS_WORKER_TASK)
     try:
         yield
     finally:
@@ -327,6 +471,11 @@ async def index() -> FileResponse:
     return FileResponse("static/index.html")
 
 
+@app.get("/synthesize")
+async def synthesize_page() -> FileResponse:
+    return FileResponse("static/synthesize.html")
+
+
 @app.get("/jobs/{job_id}")
 async def job_page(job_id: str) -> FileResponse:
     return FileResponse("static/jobs.html")
@@ -336,14 +485,20 @@ async def job_page(job_id: str) -> FileResponse:
 async def health() -> dict[str, Any]:
     nemotron_ok = False
     nemotron_error = None
+    tts_capabilities = fallback_synthesis_capabilities(SYNTHESIS_MAX_CHARS)
     if nemotron_enabled():
         try:
-            headers = {"Authorization": f"Bearer {NEMOTRON_API_KEY}"} if NEMOTRON_API_KEY else {}
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                resp = await client.get(f"{NEMOTRON_BASE_URL}/models", headers=headers)
-                nemotron_ok = resp.status_code == 200
-                if resp.status_code == 401:
-                    nemotron_error = "API key rejected"
+            resp = await request_model_inventory(NEMOTRON_BASE_URL, NEMOTRON_API_KEY)
+            nemotron_ok = resp.status_code == 200
+            if nemotron_ok:
+                try:
+                    tts_capabilities = capabilities_from_inventory_response(
+                        resp, SYNTHESIS_MAX_CHARS,
+                    )
+                except (TypeError, ValueError):
+                    pass
+            if resp.status_code == 401:
+                nemotron_error = "API key rejected"
         except Exception as e:
             nemotron_error = str(e)
     return {
@@ -355,8 +510,98 @@ async def health() -> dict[str, Any]:
         "mistral_word_timestamps": mistral_model_supports_word_timestamps(MISTRAL_MODEL_ID),
         "nemotron_enabled": nemotron_enabled(),
         "nemotron_reachable": nemotron_ok,
+        "nemotron_tts_available": tts_capabilities.available,
+        "nemotron_tts_model": tts_capabilities.model_id,
         **({"nemotron_error": nemotron_error} if nemotron_error else {}),
     }
+
+
+@app.get("/api/synthesis/capabilities")
+async def synthesis_capabilities() -> JSONResponse:
+    capabilities = await get_synthesis_capabilities()
+    return JSONResponse({
+        "available": capabilities.available,
+        "discovered": capabilities.discovered,
+        "provider": capabilities.provider,
+        "model_id": capabilities.model_id,
+        "voices": list(capabilities.voices),
+        "languages": list(capabilities.languages),
+        "default_language": capabilities.default_language,
+        "max_chars": capabilities.max_chars,
+    })
+
+
+@app.post("/api/synthesis/jobs")
+async def create_synthesis_job(
+    text: str = Form(...),
+    language: str = Form("en-US"),
+    voice: str = Form(""),
+    provider: str = Form(""),
+) -> JSONResponse:
+    if not nemotron_enabled():
+        raise HTTPException(
+            status_code=503,
+            detail="Speech synthesis is not configured. Set NEMOTRON_BASE_URL.",
+        )
+    provider = (provider or "nemotron").strip().lower()
+    if provider not in SYNTHESIS_PROVIDERS:
+        raise HTTPException(status_code=400, detail="Invalid synthesis provider.")
+    try:
+        text, voice = normalize_synthesis_input(text, voice, SYNTHESIS_MAX_CHARS)
+    except SynthesisValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    language = language.strip()
+    capabilities = await get_synthesis_capabilities()
+    if capabilities.discovered:
+        if language not in capabilities.languages:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid synthesis language for model '{capabilities.model_id}'.",
+            )
+        if voice and voice not in capabilities.voices:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid synthesis voice for model '{capabilities.model_id}'.",
+            )
+    if queued_job_count(JobKind.SYNTHESIZE) >= MAX_QUEUED_SYNTHESIS_JOBS:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many queued synthesis jobs. Please try again later.",
+        )
+
+    global JOB_SEQ
+    JOB_SEQ += 1
+    job_id = str(uuid.uuid4())
+    JOBS[job_id] = {
+        "kind": JobKind.SYNTHESIZE.value,
+        "status": "queued",
+        "progress": 5,
+        "message": "Queued",
+        "created_at": time.time(),
+        "created_seq": JOB_SEQ,
+        "filename": f"speech-{job_id[:8]}.wav",
+        "provider": provider,
+        "language": language,
+        "voice": voice,
+        "text": text,
+        "text_chars": len(text),
+        "text_preview": text[:160] + ("…" if len(text) > 160 else ""),
+        "audio_path": None,
+        "audio_duration_seconds": None,
+        "audio_sample_rate": None,
+        "audio_byte_size": None,
+        "audio_content_type": "audio/wav",
+        "error": None,
+    }
+    await SYNTHESIS_JOB_QUEUE.put(job_id)
+    return JSONResponse(
+        {
+            "job_id": job_id,
+            "job_url": f"/jobs/{job_id}",
+            "status_url": f"/api/jobs/{job_id}",
+        },
+        status_code=202,
+    )
 
 
 @app.post("/api/jobs")
@@ -403,8 +648,7 @@ async def create_job(
         )
 
     # Enforce maximum number of queued jobs.
-    queued_count = sum(1 for j in JOBS.values() if j["status"] == "queued")
-    if queued_count >= MAX_QUEUED_JOBS:
+    if queued_job_count(JobKind.TRANSCRIBE) >= MAX_QUEUED_JOBS:
         raise HTTPException(
             status_code=429,
             detail="Too many queued jobs. Please try again later.",
@@ -468,6 +712,7 @@ async def create_job(
     JOB_SEQ += 1
     job_id = str(uuid.uuid4())
     JOBS[job_id] = {
+        "kind": JobKind.TRANSCRIBE.value,
         "status": "queued",
         "progress": 5,
         "message": "Queued",
@@ -505,6 +750,26 @@ async def create_job(
             "status_url": f"/api/jobs/{job_id}",
         },
         status_code=202,
+    )
+
+
+@app.get("/api/jobs/{job_id}/audio")
+async def get_job_audio(job_id: str, download: str = "") -> FileResponse:
+    job = JOBS.get(job_id)
+    audio_path = job.get("audio_path") if job else None
+    if (
+        not job
+        or job_kind(job) != JobKind.SYNTHESIZE
+        or job.get("status") != "completed"
+        or not audio_path
+        or not Path(audio_path).is_file()
+    ):
+        raise HTTPException(status_code=404, detail="Audio not found.")
+    return FileResponse(
+        audio_path,
+        media_type="audio/wav",
+        filename=job["filename"],
+        content_disposition_type="attachment" if parse_form_bool(download) else "inline",
     )
 
 
