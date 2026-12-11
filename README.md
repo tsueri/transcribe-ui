@@ -1,4 +1,4 @@
-# Voxtral UI
+# Transcribe UI
 
 A self-hosted web interface for queued transcription jobs with two providers:
 - Self-hosted [Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B) served by [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) (see below)
@@ -102,18 +102,18 @@ The server must be reachable from the app container (for example over NetBird). 
 
 ## Security
 
-Voxtral UI has **no built-in authentication or rate limiting**. It is designed to run in trusted local environments or private networks.
+Transcribe UI has **no built-in authentication or rate limiting**. It is designed to run in trusted local environments or private networks.
 
 **Do not expose this application directly to the public internet.**
 
-For internet-facing or shared deployments, place Voxtral UI behind a reverse proxy with authentication enabled. Example using Nginx with HTTP basic auth:
+For internet-facing or shared deployments, place Transcribe UI behind a reverse proxy with authentication enabled. Example using Nginx with HTTP basic auth:
 
 ```nginx
 server {
     listen 443 ssl;
-    server_name voxtral.example.com;
+    server_name transcribe.example.com;
 
-    auth_basic "Voxtral UI";
+    auth_basic "Transcribe UI";
     auth_basic_user_file /etc/nginx/.htpasswd;
 
     location / {
@@ -133,7 +133,7 @@ htpasswd -c /etc/nginx/.htpasswd youruser
 
 ## About
 
-This project uses the [Mistral API](https://docs.mistral.ai/) (Voxtral Transcribe 3) and, optionally, NVIDIA's [Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B) (OpenMDW license) for speech-to-text transcription. Voxtral UI is an **independent, community-built interface** and is not developed, maintained, endorsed, or affiliated with [Mistral AI](https://mistral.ai/) in any way. All trademarks belong to their respective owners.
+This project uses the [Mistral API](https://docs.mistral.ai/) (Voxtral Transcribe 3) and, optionally, NVIDIA's [Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B) (OpenMDW license) for speech-to-text transcription. Transcribe UI is an **independent, community-built interface** and is not developed, maintained, endorsed, or affiliated with [Mistral AI](https://mistral.ai/) in any way. All trademarks belong to their respective owners.
 
 ## License
 

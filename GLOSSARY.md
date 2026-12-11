@@ -1,6 +1,6 @@
-# Voxtral UI
+# Transcribe UI
 
-Voxtral UI accepts audio and video files for queued transcription using a self-hosted Nemotron server or the external Mistral model. This glossary defines the domain language shared by the application and its design discussions.
+Transcribe UI accepts audio and video files for queued transcription using a self-hosted Nemotron server or the external Mistral model. This glossary defines the domain language shared by the application and its design discussions.
 
 ## Language
 
