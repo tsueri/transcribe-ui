@@ -162,6 +162,10 @@ def serialize_job(job_id: str) -> dict[str, Any]:
     }
 
 
+TRANSCRIPTION_PROGRESS_BASE = 65
+TRANSCRIPTION_PROGRESS_SPAN = 30
+
+
 def apply_chunk_event(job: dict[str, Any], event: ChunkProgressEvent) -> None:
     """Translate a provider chunk progress event into job fields."""
     if isinstance(event, ChunkingStarted):
@@ -171,10 +175,14 @@ def apply_chunk_event(job: dict[str, Any], event: ChunkProgressEvent) -> None:
     elif isinstance(event, ChunkStarted):
         job["current_chunk_index"] = event.index
         job["message"] = f"Transcribing chunk {event.index}/{event.total_chunks}"
-        job["progress"] = 65 + int(30 * (event.index - 1) / max(event.total_chunks, 1))
+        job["progress"] = TRANSCRIPTION_PROGRESS_BASE + int(
+            TRANSCRIPTION_PROGRESS_SPAN * (event.index - 1) / max(event.total_chunks, 1)
+        )
     elif isinstance(event, ChunkCompleted):
         job["chunks_completed"] = event.index
-        job["progress"] = 65 + int(30 * event.index / max(event.total_chunks, 1))
+        job["progress"] = TRANSCRIPTION_PROGRESS_BASE + int(
+            TRANSCRIPTION_PROGRESS_SPAN * event.index / max(event.total_chunks, 1)
+        )
 
 
 def build_providers() -> dict[str, TranscriptionProvider]:
@@ -182,7 +190,7 @@ def build_providers() -> dict[str, TranscriptionProvider]:
     return {
         "local": LocalTranscriptionProvider(),
         "mistral": MistralTranscriptionProvider(
-            api_key=MISTRAL_API_KEY,
+            api_key=lambda: MISTRAL_API_KEY,
             base_url=MISTRAL_API_BASE_URL,
         ),
     }
@@ -201,7 +209,7 @@ async def process_job(job_id: str, providers: dict[str, TranscriptionProvider]) 
         job["message"] = "Normalizing audio"
         await asyncio.get_running_loop().run_in_executor(None, normalize_audio, in_path, wav_path)
 
-        job["progress"] = 65
+        job["progress"] = TRANSCRIPTION_PROGRESS_BASE
         if job["provider"] == "mistral":
             job["message"] = "Transcribing with Mistral API"
         result = await providers[job["provider"]].transcribe(

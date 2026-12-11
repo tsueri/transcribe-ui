@@ -69,6 +69,11 @@ def test_transcription_result_has_one_explicit_shape() -> None:
     assert result.word_timestamps is words
     assert result.subtitle_segments is subtitles
 
+    with pytest.raises(FrozenInstanceError):
+        result.text = "changed"  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        result.subtitle_segments = []  # type: ignore[misc]
+
 
 @pytest.mark.parametrize(
     "provider_cls",

@@ -272,3 +272,37 @@ class TestFailures:
 
         with pytest.raises(RuntimeError, match="^Mistral API key not configured\\.$"):
             asyncio.run(provider.transcribe(TranscriptionRequest("/tmp/a.wav", "en")))
+
+    def test_api_key_callable_is_resolved_on_every_call(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        keys: list[str] = []
+
+        def fake_sync(*args: Any) -> dict[str, Any]:
+            keys.append(args[5])
+            return {"text": "ok"}
+
+        monkeypatch.setattr("transcription._transcribe_mistral_wav_sync", fake_sync)
+        current = {"key": "first"}
+        provider = MistralTranscriptionProvider(api_key=lambda: current["key"])
+        request = TranscriptionRequest("/tmp/a.wav", "en")
+
+        asyncio.run(provider.transcribe(request))
+        current["key"] = "second"
+        asyncio.run(provider.transcribe(request))
+
+        assert keys == ["first", "second"]
+
+    def test_segment_fallback_supplies_subtitle_segments_on_new_result(self) -> None:
+        operation = FakeOperation(
+            {"text": "x", "segments": []},
+            {"segments": [{"start": 0.0, "end": 1.0, "text": "cue"}]},
+        )
+
+        result = transcribe(operation, TranscriptionRequest(
+            "/tmp/a.wav", "en", ("word",), want_subtitles=True,
+        ))
+
+        assert result.subtitle_segments == [
+            {"start": 0.0, "end": 1.0, "text": "cue", "speaker_id": None}
+        ]
