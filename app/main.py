@@ -19,12 +19,13 @@ from fastapi.staticfiles import StaticFiles
 
 from synthesis import (
     NEMOTRON_TTS_TIMEOUT_SECONDS,
-    SYNTHESIS_LANGUAGES,
     SYNTHESIS_MAX_CHARS,
-    SYNTHESIS_VOICES,
     NemotronSynthesisProvider,
+    SynthesisCapabilities,
     SynthesisProvider,
     SynthesisRequest,
+    capabilities_from_model_inventory,
+    fallback_synthesis_capabilities,
 )
 from transcription import (
     MISTRAL_API_BASE_URL,
@@ -69,6 +70,10 @@ NEMOTRON_WORKER_TASK: asyncio.Task | None = None
 EXTERNAL_WORKER_TASK: asyncio.Task | None = None
 SYNTHESIS_WORKER_TASK: asyncio.Task | None = None
 JOB_SEQ = 0
+SYNTHESIS_CAPABILITIES_CACHE_SECONDS = 60.0
+SYNTHESIS_CAPABILITIES_CACHE: SynthesisCapabilities | None = None
+SYNTHESIS_CAPABILITIES_CACHE_TIME = 0.0
+SYNTHESIS_CAPABILITIES_LOCK = asyncio.Lock()
 
 
 def mistral_api_enabled() -> bool:
@@ -259,6 +264,37 @@ def build_synthesis_providers() -> dict[str, SynthesisProvider]:
     }
 
 
+async def discover_synthesis_capabilities() -> SynthesisCapabilities:
+    if not nemotron_enabled():
+        return fallback_synthesis_capabilities(SYNTHESIS_MAX_CHARS)
+    return await build_synthesis_providers()["nemotron"].capabilities()
+
+
+async def get_synthesis_capabilities() -> SynthesisCapabilities:
+    """Return briefly cached model capabilities, including discovery failures."""
+    global SYNTHESIS_CAPABILITIES_CACHE, SYNTHESIS_CAPABILITIES_CACHE_TIME
+    now = time.monotonic()
+    if (
+        SYNTHESIS_CAPABILITIES_CACHE is not None
+        and now - SYNTHESIS_CAPABILITIES_CACHE_TIME < SYNTHESIS_CAPABILITIES_CACHE_SECONDS
+    ):
+        return SYNTHESIS_CAPABILITIES_CACHE
+    async with SYNTHESIS_CAPABILITIES_LOCK:
+        now = time.monotonic()
+        if (
+            SYNTHESIS_CAPABILITIES_CACHE is not None
+            and now - SYNTHESIS_CAPABILITIES_CACHE_TIME < SYNTHESIS_CAPABILITIES_CACHE_SECONDS
+        ):
+            return SYNTHESIS_CAPABILITIES_CACHE
+        try:
+            capabilities = await discover_synthesis_capabilities()
+        except Exception:
+            capabilities = fallback_synthesis_capabilities(SYNTHESIS_MAX_CHARS)
+        SYNTHESIS_CAPABILITIES_CACHE = capabilities
+        SYNTHESIS_CAPABILITIES_CACHE_TIME = now
+        return capabilities
+
+
 async def process_job(job_id: str, providers: dict[str, TranscriptionProvider]) -> None:
     job = JOBS[job_id]
     in_path = job["input_path"]
@@ -429,12 +465,20 @@ async def job_page(job_id: str) -> FileResponse:
 async def health() -> dict[str, Any]:
     nemotron_ok = False
     nemotron_error = None
+    tts_capabilities = fallback_synthesis_capabilities(SYNTHESIS_MAX_CHARS)
     if nemotron_enabled():
         try:
             headers = {"Authorization": f"Bearer {NEMOTRON_API_KEY}"} if NEMOTRON_API_KEY else {}
             async with httpx.AsyncClient(timeout=5.0) as client:
                 resp = await client.get(f"{NEMOTRON_BASE_URL}/models", headers=headers)
                 nemotron_ok = resp.status_code == 200
+                if resp.status_code == 200:
+                    try:
+                        tts_capabilities = capabilities_from_model_inventory(
+                            resp.json(), SYNTHESIS_MAX_CHARS,
+                        )
+                    except (TypeError, ValueError):
+                        pass
                 if resp.status_code == 401:
                     nemotron_error = "API key rejected"
         except Exception as e:
@@ -448,8 +492,25 @@ async def health() -> dict[str, Any]:
         "mistral_word_timestamps": mistral_model_supports_word_timestamps(MISTRAL_MODEL_ID),
         "nemotron_enabled": nemotron_enabled(),
         "nemotron_reachable": nemotron_ok,
+        "nemotron_tts_available": tts_capabilities.available,
+        "nemotron_tts_model": tts_capabilities.model_id,
         **({"nemotron_error": nemotron_error} if nemotron_error else {}),
     }
+
+
+@app.get("/api/synthesis/capabilities")
+async def synthesis_capabilities() -> JSONResponse:
+    capabilities = await get_synthesis_capabilities()
+    return JSONResponse({
+        "available": capabilities.available,
+        "discovered": capabilities.discovered,
+        "provider": capabilities.provider,
+        "model_id": capabilities.model_id,
+        "voices": list(capabilities.voices),
+        "languages": list(capabilities.languages),
+        "default_language": capabilities.default_language,
+        "max_chars": capabilities.max_chars,
+    })
 
 
 @app.post("/api/synthesis/jobs")
@@ -477,10 +538,23 @@ async def create_synthesis_job(
         )
     language = language.strip()
     voice = voice.strip()
-    if language not in SYNTHESIS_LANGUAGES:
-        raise HTTPException(status_code=400, detail="Invalid synthesis language.")
-    if voice and voice not in SYNTHESIS_VOICES:
-        raise HTTPException(status_code=400, detail="Invalid synthesis voice.")
+    if voice and re.fullmatch(r"[+-]?\d+", voice):
+        raise HTTPException(
+            status_code=400,
+            detail="Synthesis voice must be a name, not a numeric index.",
+        )
+    capabilities = await get_synthesis_capabilities()
+    if capabilities.discovered:
+        if language not in capabilities.languages:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid synthesis language for model '{capabilities.model_id}'.",
+            )
+        if voice and voice not in capabilities.voices:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid synthesis voice for model '{capabilities.model_id}'.",
+            )
     queued_count = sum(
         1 for job in JOBS.values()
         if job["status"] == "queued" and job.get("kind", "transcribe") == "synthesize"
