@@ -318,7 +318,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                 pass
 
 
-app = FastAPI(title="Voxtral Transcription UI", lifespan=lifespan)
+app = FastAPI(title="Transcribe UI", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 
