@@ -68,6 +68,33 @@ def test_jobs_page_uses_contextual_title_and_repository_branding() -> None:
     assert (REPOSITORY_URL, "transcribe-ui") in page.links
 
 
+def test_synthesis_page_uses_transcribe_ui_branding() -> None:
+    page = parse_page("/synthesize")
+
+    assert "Transcribe UI" in page.title
+    assert page.h1 == "Transcribe UI"
+    assert (REPOSITORY_URL, "transcribe-ui") in page.links
+
+
+def test_main_synthesis_and_job_pages_link_both_modes() -> None:
+    for path in ("/", "/synthesize", "/jobs/example-job"):
+        page = parse_page(path)
+        assert ("/", "Transcribe") in page.links
+        assert ("/synthesize", "Synthesize") in page.links
+
+
+def test_jobs_page_has_a_separate_synthesis_result_section() -> None:
+    response = TestClient(main.app).get("/jobs/example-job")
+
+    assert response.status_code == 200
+    for element_id in (
+        "synthesis-section", "audio-player", "download-wav", "synthesis-preview",
+        "synthesis-voice", "synthesis-language", "synthesis-duration",
+        "synthesis-sample-rate", "synthesis-byte-size",
+    ):
+        assert f'id="{element_id}"' in response.text
+
+
 def test_openapi_document_uses_transcribe_ui_title() -> None:
     response = TestClient(main.app).get("/openapi.json")
 

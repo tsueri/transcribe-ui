@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Synthesize — Transcribe UI</title>
+  <link rel="stylesheet" href="/static/style.css?v=17" />
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Transcribe UI</h1>
+      <p class="subtitle">Turn text into speech on your self-hosted Nemotron server</p>
+      <nav class="app-nav" aria-label="Primary">
+        <a href="/">Transcribe</a>
+        <a href="/synthesize" aria-current="page">Synthesize</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="card">
+        <h2>Text To Speech</h2>
+        <form id="synthesis-form">
+          <label for="synthesis-text" class="label">Text</label>
+          <textarea
+            id="synthesis-text"
+            class="synthesis-textarea"
+            name="text"
+            placeholder="Enter the text you want to hear..."
+            required
+            autofocus
+          ></textarea>
+
+          <div class="options-row">
+            <label for="synthesis-language" class="label">Language</label>
+            <select id="synthesis-language" class="select" name="language">
+              <option value="en-US" selected>en-US</option>
+              <option value="es-ES">es-ES</option>
+              <option value="de-DE">de-DE</option>
+              <option value="fr-FR">fr-FR</option>
+              <option value="it-IT">it-IT</option>
+              <option value="vi-VN">vi-VN</option>
+              <option value="hi-IN">hi-IN</option>
+              <option value="ar-AE">ar-AE</option>
+              <option value="ar-SA">ar-SA</option>
+              <option value="ar-MSA">ar-MSA</option>
+              <option value="ko-KR">ko-KR</option>
+              <option value="pt-BR">pt-BR</option>
+            </select>
+          </div>
+
+          <div class="options-row">
+            <label for="synthesis-voice" class="label">Voice</label>
+            <select id="synthesis-voice" class="select" name="voice">
+              <option value="" selected>Default</option>
+              <option value="John">John</option>
+              <option value="Sofia">Sofia</option>
+              <option value="Aria">Aria</option>
+              <option value="Jason">Jason</option>
+              <option value="Leo">Leo</option>
+            </select>
+          </div>
+
+          <button id="synthesize-btn" class="btn btn-primary" type="submit">
+            <span id="synthesize-btn-text">Synthesize</span>
+            <span id="synthesize-spinner" class="spinner hidden" aria-hidden="true"></span>
+          </button>
+        </form>
+      </section>
+
+      <section id="error-section" class="card error-card hidden" aria-live="assertive">
+        <h2>Error</h2>
+        <p id="error-message"></p>
+        <button id="error-dismiss" class="btn btn-secondary" type="button">Dismiss</button>
+      </section>
+    </main>
+
+    <footer>
+      <p><a href="https://github.com/tsueri/transcribe-ui" target="_blank" rel="noopener">transcribe-ui</a> - MIT License</p>
+    </footer>
+  </div>
+
+  <script src="/static/synthesize.js?v=1"></script>
+</body>
+</html>

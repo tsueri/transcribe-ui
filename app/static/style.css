@@ -593,6 +593,73 @@ header h1 {
   accent-color: var(--color-accent);
 }
 
+/* ── Speech synthesis ─────────────────────────────────────── */
+.app-nav {
+  display: flex;
+  justify-content: center;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}
+
+.app-nav a {
+  color: var(--color-text-muted);
+  font-size: 0.875rem;
+  font-weight: 600;
+  padding: 0.4rem 0.9rem;
+  border-radius: var(--radius-sm);
+  text-decoration: none;
+}
+
+.app-nav a:hover,
+.app-nav a[aria-current="page"] {
+  color: var(--color-text);
+  background: var(--color-surface-alt);
+}
+
+.synthesis-textarea {
+  width: 100%;
+  min-height: 260px;
+  margin-top: 0.6rem;
+  padding: 1rem;
+  resize: vertical;
+  background: var(--color-surface-alt);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  color: var(--color-text);
+  font: inherit;
+  line-height: 1.7;
+}
+
+.synthesis-textarea:focus {
+  outline: none;
+  border-color: var(--color-accent);
+}
+
+.audio-player {
+  width: 100%;
+  margin: 1rem 0;
+}
+
+.preview-title {
+  margin-top: 1.5rem;
+  color: var(--color-text-muted);
+  font-size: 0.875rem;
+}
+
+.synthesis-preview {
+  margin-top: 0.6rem;
+  padding: 1rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--color-surface-alt);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: 0.875rem;
+  line-height: 1.7;
+}
+
 /* ── Mic panel ────────────────────────────────────────────── */
 .mic-panel {
   display: flex;
