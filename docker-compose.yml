@@ -3,7 +3,7 @@ services:
   app:
     build:
       context: ./app
-    image: voxtral-app:latest
+    image: transcribe-ui:latest
     environment:
       MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
       MISTRAL_MODEL_ID: ${MISTRAL_MODEL_ID:-voxtral-small-transcribe-3}
