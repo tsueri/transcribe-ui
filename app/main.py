@@ -25,6 +25,7 @@ from transcription import (
     ChunkStarted,
     LocalTranscriptionProvider,
     MistralTranscriptionProvider,
+    TranscriptionProvider,
     TranscriptionRequest,
 )
 
@@ -184,21 +185,20 @@ def apply_chunk_event(job: dict[str, Any], event: ChunkProgressEvent) -> None:
         job["progress"] = 65 + int(30 * event.index / max(event.total_chunks, 1))
 
 
-async def process_job(
-    job_id: str,
-    mistral_provider: MistralTranscriptionProvider | None = None,
-    local_provider: LocalTranscriptionProvider | None = None,
-) -> None:
-    job = JOBS[job_id]
-    if local_provider is None:
-        local_provider = LocalTranscriptionProvider()
-    if mistral_provider is None:
-        mistral_provider = MistralTranscriptionProvider(
+def build_providers() -> dict[str, TranscriptionProvider]:
+    """Construct the production provider-to-adapter mapping."""
+    return {
+        "local": LocalTranscriptionProvider(),
+        "mistral": MistralTranscriptionProvider(
             api_key=MISTRAL_API_KEY,
             base_url=MISTRAL_API_BASE_URL,
-        )
+        ),
+    }
+
+
+async def process_job(job_id: str, providers: dict[str, TranscriptionProvider]) -> None:
+    job = JOBS[job_id]
     in_path = job["input_path"]
-    language = job["language"]
 
     out_fd, wav_path = tempfile.mkstemp(suffix=".wav")
     os.close(out_fd)
@@ -212,40 +212,25 @@ async def process_job(
         job["progress"] = 65
         if job["provider"] == "mistral":
             job["message"] = "Transcribing with Mistral API"
-            request = TranscriptionRequest(
+        result = await providers[job["provider"]].transcribe(
+            TranscriptionRequest(
                 normalized_wav_path=wav_path,
-                language=language,
+                language=job["language"],
                 timestamp_granularities=tuple(job.get("timestamp_granularities_effective") or ()),
                 want_subtitles=bool(job.get("want_srt") or job.get("want_vtt")),
                 diarize=bool(job.get("diarize")),
                 context_bias=job.get("context_bias"),
-            )
-            mistral_result = await mistral_provider.transcribe(request)
-            result = {
-                "text": mistral_result.text,
-                "language": mistral_result.language,
-                "word_timestamps": mistral_result.word_timestamps,
-                "subtitle_segments": mistral_result.subtitle_segments,
-            }
-        else:
-            local_result = await local_provider.transcribe(
-                TranscriptionRequest(normalized_wav_path=wav_path, language=language),
-                lambda event: apply_chunk_event(job, event),
-            )
-            result = {
-                "text": local_result.text,
-                "language": local_result.language,
-                "word_timestamps": local_result.word_timestamps,
-                "subtitle_segments": local_result.subtitle_segments,
-            }
+            ),
+            lambda event: apply_chunk_event(job, event),
+        )
 
         job["status"] = "completed"
         job["progress"] = 100
         job["message"] = "Completed"
-        job["result_text"] = result["text"]
-        job["detected_language"] = result["language"]
-        job["word_timestamps_data"] = result.get("word_timestamps") or []
-        job["subtitle_segments"] = result.get("subtitle_segments") or []
+        job["result_text"] = result.text
+        job["detected_language"] = result.language
+        job["word_timestamps_data"] = result.word_timestamps or []
+        job["subtitle_segments"] = result.subtitle_segments or []
     except Exception as exc:
         job["status"] = "failed"
         job["progress"] = 100
@@ -264,12 +249,15 @@ def queue_for_provider(provider: str) -> asyncio.Queue[str]:
     return LOCAL_JOB_QUEUE
 
 
-async def queue_worker(queue: asyncio.Queue[str]) -> None:
+async def queue_worker(
+    queue: asyncio.Queue[str],
+    providers: dict[str, TranscriptionProvider],
+) -> None:
     while True:
         job_id = await queue.get()
         try:
             if job_id in JOBS:
-                await process_job(job_id)
+                await process_job(job_id, providers)
         finally:
             queue.task_done()
 
@@ -295,8 +283,9 @@ async def job_ttl_cleanup() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     global LOCAL_WORKER_TASK, EXTERNAL_WORKER_TASK
-    LOCAL_WORKER_TASK = asyncio.create_task(queue_worker(LOCAL_JOB_QUEUE))
-    EXTERNAL_WORKER_TASK = asyncio.create_task(queue_worker(EXTERNAL_JOB_QUEUE))
+    providers = build_providers()
+    LOCAL_WORKER_TASK = asyncio.create_task(queue_worker(LOCAL_JOB_QUEUE, providers))
+    EXTERNAL_WORKER_TASK = asyncio.create_task(queue_worker(EXTERNAL_JOB_QUEUE, providers))
     cleanup_task = asyncio.create_task(job_ttl_cleanup())
     try:
         yield
