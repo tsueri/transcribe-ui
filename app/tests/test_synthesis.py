@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import synthesis
 from synthesis import (
     NemotronSynthesisProvider,
+    SynthesisCapabilities,
     SynthesisProvider,
     SynthesisRequest,
     SynthesisResult,
@@ -66,6 +67,24 @@ def test_empty_text_is_rejected_before_the_operation(text: str, tmp_path: Path) 
         asyncio.run(provider.synthesize(SynthesisRequest(text, "en-US", "", str(tmp_path / "a.wav"))))
 
     assert called is False
+
+
+def test_numeric_voice_index_is_rejected_before_the_operation(tmp_path: Path) -> None:
+    called = False
+
+    async def operation(_text: str, _language: str, _voice: str) -> bytes:
+        nonlocal called
+        called = True
+        return wav_bytes()
+
+    provider = NemotronSynthesisProvider(operation)
+    with pytest.raises(ValueError, match="name.*numeric index"):
+        asyncio.run(provider.synthesize(
+            SynthesisRequest("Hello", "en-US", "3", str(tmp_path / "speech.wav")),
+        ))
+
+    assert called is False
+    assert not (tmp_path / "speech.wav").exists()
 
 
 def test_over_limit_text_names_the_limit_and_does_not_write(tmp_path: Path) -> None:
@@ -177,6 +196,87 @@ class TestServerCall:
         with pytest.raises(RuntimeError, match="non-WAV"):
             self.run_provider(tmp_path, handler)
         assert not (tmp_path / "speech.wav").exists()
+
+
+def test_model_inventory_discovers_the_loaded_speech_model() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["method"] = request.method
+        seen["url"] = str(request.url)
+        seen["auth"] = request.headers.get("authorization")
+        return httpx.Response(200, json={"data": [
+            {"id": "nemotron-asr", "capability": "transcription"},
+            {
+                "id": "magpietts-multilingual",
+                "capability": "speech",
+                "voices": ["Sofia", "Custom Speaker"],
+                "languages": ["en-US", "de-DE"],
+            },
+        ]})
+
+    real_client = httpx.AsyncClient
+
+    def client_factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    provider = NemotronSynthesisProvider(
+        base_url="http://ai01.test:8080/v1",
+        api_key="inventory-secret",
+        max_chars=4321,
+    )
+    original = synthesis.httpx.AsyncClient
+    synthesis.httpx.AsyncClient = client_factory  # type: ignore[misc]
+    try:
+        capabilities = asyncio.run(provider.capabilities())
+    finally:
+        synthesis.httpx.AsyncClient = original  # type: ignore[misc]
+
+    assert seen == {
+        "method": "GET",
+        "url": "http://ai01.test:8080/v1/models",
+        "auth": "Bearer inventory-secret",
+    }
+    assert capabilities == SynthesisCapabilities(
+        available=True,
+        discovered=True,
+        provider="nemotron",
+        model_id="magpietts-multilingual",
+        voices=("Sofia", "Custom Speaker"),
+        languages=("en-US", "de-DE"),
+        default_language="en-US",
+        max_chars=4321,
+    )
+
+
+@pytest.mark.parametrize("response", [
+    httpx.Response(401, json={"detail": "unauthorized"}),
+    httpx.Response(200, json={"data": [{"id": "nemotron-asr", "capability": "transcription"}]}),
+    httpx.Response(200, content=b"not-json"),
+    httpx.Response(200, json={"data": [{"id": "magpietts", "capability": "speech"}]}),
+])
+def test_inventory_failure_or_no_speech_model_returns_unavailable_fallback(
+    response: httpx.Response,
+) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return response
+
+    real_client = httpx.AsyncClient
+
+    def client_factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    provider = NemotronSynthesisProvider(base_url="http://ai01.test:8080/v1", max_chars=2222)
+    original = synthesis.httpx.AsyncClient
+    synthesis.httpx.AsyncClient = client_factory  # type: ignore[misc]
+    try:
+        capabilities = asyncio.run(provider.capabilities())
+    finally:
+        synthesis.httpx.AsyncClient = original  # type: ignore[misc]
+
+    assert capabilities == synthesis.fallback_synthesis_capabilities(2222)
+    assert capabilities.available is False
+    assert capabilities.discovered is False
 
 
 def wav_bytes() -> bytes:

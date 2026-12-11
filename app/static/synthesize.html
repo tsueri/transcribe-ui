@@ -20,6 +20,13 @@
     <main>
       <section class="card">
         <h2>Text To Speech</h2>
+        <p id="synthesis-availability" class="status-badge checking" role="status">
+          Checking speech synthesis availability...
+        </p>
+        <p id="synthesis-unavailable" class="hint hidden">
+          Speech synthesis is unavailable. Load a speech model on the Nemotron server;
+          this is a server configuration issue, not a problem with your text.
+        </p>
         <form id="synthesis-form">
           <label for="synthesis-text" class="label">Text</label>
           <textarea
@@ -33,35 +40,19 @@
 
           <div class="options-row">
             <label for="synthesis-language" class="label">Language</label>
-            <select id="synthesis-language" class="select" name="language">
+            <select id="synthesis-language" class="select" name="language" disabled>
               <option value="en-US" selected>en-US</option>
-              <option value="es-ES">es-ES</option>
-              <option value="de-DE">de-DE</option>
-              <option value="fr-FR">fr-FR</option>
-              <option value="it-IT">it-IT</option>
-              <option value="vi-VN">vi-VN</option>
-              <option value="hi-IN">hi-IN</option>
-              <option value="ar-AE">ar-AE</option>
-              <option value="ar-SA">ar-SA</option>
-              <option value="ar-MSA">ar-MSA</option>
-              <option value="ko-KR">ko-KR</option>
-              <option value="pt-BR">pt-BR</option>
             </select>
           </div>
 
           <div class="options-row">
             <label for="synthesis-voice" class="label">Voice</label>
-            <select id="synthesis-voice" class="select" name="voice">
+            <select id="synthesis-voice" class="select" name="voice" disabled>
               <option value="" selected>Default</option>
-              <option value="John">John</option>
-              <option value="Sofia">Sofia</option>
-              <option value="Aria">Aria</option>
-              <option value="Jason">Jason</option>
-              <option value="Leo">Leo</option>
             </select>
           </div>
 
-          <button id="synthesize-btn" class="btn btn-primary" type="submit">
+          <button id="synthesize-btn" class="btn btn-primary" type="submit" disabled>
             <span id="synthesize-btn-text">Synthesize</span>
             <span id="synthesize-spinner" class="spinner hidden" aria-hidden="true"></span>
           </button>
@@ -80,6 +71,6 @@
     </footer>
   </div>
 
-  <script src="/static/synthesize.js?v=1"></script>
+  <script src="/static/synthesize.js?v=2"></script>
 </body>
 </html>

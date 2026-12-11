@@ -5,12 +5,19 @@ from pathlib import Path
 import sys
 from typing import Any
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import main
+from synthesis import (
+    SYNTHESIS_LANGUAGES,
+    SYNTHESIS_MAX_CHARS,
+    SYNTHESIS_VOICES,
+    SynthesisCapabilities,
+)
 
 
 @pytest.fixture
@@ -19,6 +26,28 @@ def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     for name in ("NEMOTRON_JOB_QUEUE", "EXTERNAL_JOB_QUEUE", "SYNTHESIS_JOB_QUEUE"):
         monkeypatch.setattr(main, name, asyncio.Queue())
     monkeypatch.setattr(main, "NEMOTRON_BASE_URL", "http://ai01.test:8080/v1")
+    monkeypatch.setattr(main, "SYNTHESIS_CAPABILITIES_CACHE", None, raising=False)
+    monkeypatch.setattr(main, "SYNTHESIS_CAPABILITIES_CACHE_TIME", 0.0, raising=False)
+    monkeypatch.setattr(main, "SYNTHESIS_CAPABILITIES_LOCK", asyncio.Lock(), raising=False)
+
+    class DiscoveredInventoryProvider:
+        async def capabilities(self) -> SynthesisCapabilities:
+            return SynthesisCapabilities(
+                available=True,
+                discovered=True,
+                provider="nemotron",
+                model_id="magpietts",
+                voices=SYNTHESIS_VOICES,
+                languages=SYNTHESIS_LANGUAGES,
+                default_language="en-US",
+                max_chars=SYNTHESIS_MAX_CHARS,
+            )
+
+    monkeypatch.setattr(
+        main,
+        "build_synthesis_providers",
+        lambda: {"nemotron": DiscoveredInventoryProvider()},
+    )
     return TestClient(main.app)
 
 
@@ -27,6 +56,152 @@ def create_synthesis(client: TestClient, **fields: str) -> Any:
         "/api/synthesis/jobs",
         data={"text": "Hello world.", "language": "en-US", "voice": "", **fields},
     )
+
+
+def test_capabilities_are_discovered_server_side_and_cached_briefly(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class InventoryProvider:
+        calls = 0
+
+        async def capabilities(self) -> SynthesisCapabilities:
+            self.calls += 1
+            return SynthesisCapabilities(
+                available=True,
+                discovered=True,
+                provider="nemotron",
+                model_id="magpietts-multilingual",
+                voices=("Sofia", "Custom Speaker"),
+                languages=("en-US", "de-DE"),
+                default_language="en-US",
+                max_chars=10000,
+            )
+
+    provider = InventoryProvider()
+    monkeypatch.setattr(main, "build_synthesis_providers", lambda: {"nemotron": provider})
+
+    first = client.get("/api/synthesis/capabilities")
+    second = client.get("/api/synthesis/capabilities")
+
+    assert first.status_code == 200
+    assert second.json() == first.json()
+    assert first.json() == {
+        "available": True,
+        "discovered": True,
+        "provider": "nemotron",
+        "model_id": "magpietts-multilingual",
+        "voices": ["Sofia", "Custom Speaker"],
+        "languages": ["en-US", "de-DE"],
+        "default_language": "en-US",
+        "max_chars": 10000,
+    }
+    assert provider.calls == 1
+    assert "secret" not in first.text.lower()
+    assert "authorization" not in first.text.lower()
+    assert "api_key" not in first.text.lower()
+
+
+def test_capability_discovery_failure_returns_the_public_fallback_contract(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FailedInventoryProvider:
+        async def capabilities(self) -> SynthesisCapabilities:
+            raise RuntimeError("inventory unavailable")
+
+    monkeypatch.setattr(
+        main, "build_synthesis_providers", lambda: {"nemotron": FailedInventoryProvider()},
+    )
+
+    response = client.get("/api/synthesis/capabilities")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "available": False,
+        "discovered": False,
+        "provider": "nemotron",
+        "model_id": None,
+        "voices": list(SYNTHESIS_VOICES),
+        "languages": list(SYNTHESIS_LANGUAGES),
+        "default_language": "en-US",
+        "max_chars": SYNTHESIS_MAX_CHARS,
+    }
+
+
+def test_capabilities_are_refreshed_after_the_cache_expires(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class InventoryProvider:
+        calls = 0
+
+        async def capabilities(self) -> SynthesisCapabilities:
+            self.calls += 1
+            return SynthesisCapabilities(
+                available=True,
+                discovered=True,
+                provider="nemotron",
+                model_id="magpietts",
+                voices=("Sofia",),
+                languages=("en-US",),
+                default_language="en-US",
+                max_chars=10000,
+            )
+
+    provider = InventoryProvider()
+    monkeypatch.setattr(main, "build_synthesis_providers", lambda: {"nemotron": provider})
+    clock = 100.0
+    monkeypatch.setattr(main.time, "monotonic", lambda: clock)
+
+    client.get("/api/synthesis/capabilities")
+    clock += 30
+    client.get("/api/synthesis/capabilities")
+    assert provider.calls == 1
+
+    clock += 31
+    client.get("/api/synthesis/capabilities")
+
+    assert provider.calls == 2
+
+
+def test_health_reuses_one_inventory_request_for_synthesis_fields(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"data": [
+            {"id": "nemotron-asr", "capability": "transcription"},
+            {
+                "id": "magpietts-multilingual",
+                "capability": "speech",
+                "voices": ["Sofia"],
+                "languages": ["en-US"],
+            },
+        ]})
+
+    real_client = httpx.AsyncClient
+
+    def client_factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", client_factory)
+    monkeypatch.setattr(main, "NEMOTRON_API_KEY", "health-secret")
+
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert len(requests) == 1
+    assert requests[0].method == "GET"
+    assert str(requests[0].url) == "http://ai01.test:8080/v1/models"
+    assert requests[0].headers["authorization"] == "Bearer health-secret"
+    assert response.json()["nemotron_reachable"] is True
+    assert response.json()["nemotron_tts_available"] is True
+    assert response.json()["nemotron_tts_model"] == "magpietts-multilingual"
+    assert "health-secret" not in response.text
 
 
 def test_create_synthesis_job_returns_shareable_urls_and_polls_without_source_text(
@@ -96,6 +271,75 @@ def test_invalid_synthesis_is_rejected_before_enqueue(
     assert expected_detail in response.json()["detail"]
     assert main.JOBS == {}
     assert main.SYNTHESIS_JOB_QUEUE.qsize() == 0
+
+
+def test_discovered_custom_voice_and_language_are_accepted(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class CustomInventoryProvider:
+        async def capabilities(self) -> SynthesisCapabilities:
+            return SynthesisCapabilities(
+                available=True,
+                discovered=True,
+                provider="nemotron",
+                model_id="custom-tts",
+                voices=("Custom Speaker",),
+                languages=("en-US", "nl-NL"),
+                default_language="en-US",
+                max_chars=10000,
+            )
+
+    monkeypatch.setattr(
+        main, "build_synthesis_providers", lambda: {"nemotron": CustomInventoryProvider()},
+    )
+
+    response = create_synthesis(client, language="nl-NL", voice="Custom Speaker")
+
+    assert response.status_code == 202
+    job = main.JOBS[response.json()["job_id"]]
+    assert job["language"] == "nl-NL"
+    assert job["voice"] == "Custom Speaker"
+
+
+def test_fallback_discovery_does_not_reject_unknown_choices(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FailedInventoryProvider:
+        async def capabilities(self) -> SynthesisCapabilities:
+            return main.fallback_synthesis_capabilities()
+
+    monkeypatch.setattr(
+        main, "build_synthesis_providers", lambda: {"nemotron": FailedInventoryProvider()},
+    )
+
+    response = create_synthesis(client, language="future-language", voice="Future Speaker")
+
+    assert response.status_code == 202
+    job = main.JOBS[response.json()["job_id"]]
+    assert job["language"] == "future-language"
+    assert job["voice"] == "Future Speaker"
+
+
+def test_numeric_voice_index_is_rejected_even_without_discovery(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FailedInventoryProvider:
+        async def capabilities(self) -> SynthesisCapabilities:
+            return main.fallback_synthesis_capabilities()
+
+    monkeypatch.setattr(
+        main, "build_synthesis_providers", lambda: {"nemotron": FailedInventoryProvider()},
+    )
+
+    response = create_synthesis(client, language="future-language", voice="2")
+
+    assert response.status_code == 400
+    assert "name" in response.json()["detail"]
+    assert "numeric" in response.json()["detail"]
+    assert main.JOBS == {}
 
 
 def test_unconfigured_synthesis_is_a_service_error(

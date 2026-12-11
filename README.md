@@ -14,7 +14,7 @@ A self-hosted web interface for queued transcription and speech-synthesis jobs, 
 - Output formats TXT, SRT and VTT, diarization (speaker labels) and context bias
 - Word-level timestamps (Nemotron; Mistral only if the configured model supports them, see Notes)
 - Copy result and download as `.txt`, `.srt` and `.vtt`
-- Text-to-WAV speech synthesis through self-hosted Nemotron MagpieTTS, with static voice/language choices
+- Text-to-WAV speech synthesis through self-hosted Nemotron MagpieTTS, with voice/language choices discovered from the loaded speech model
 - Independent transcription and synthesis queues, inline audio playback and WAV downloads
 - Docker Compose deployment
 
@@ -55,9 +55,10 @@ Set variables in `.env` next to `docker-compose.yml`.
 | `GET`  | `/` | Transcription web UI |
 | `GET`  | `/synthesize` | Speech-synthesis web UI |
 | `GET`  | `/jobs/{job_id}` | Job status and result page |
-| `GET`  | `/health` | App status, configured providers and Nemotron reachability |
+| `GET`  | `/health` | App status, configured providers, Nemotron reachability and speech-model availability |
 | `POST` | `/api/jobs` | Create a transcription job (`provider=nemotron\|mistral`; omitted: Nemotron if configured, else Mistral) |
-| `POST` | `/api/synthesis/jobs` | Create a Nemotron synthesis job from `text`, `language`, and optional `voice` form fields |
+| `GET`  | `/api/synthesis/capabilities` | Discover synthesis availability, speech model, voices, languages, default language and character limit |
+| `POST` | `/api/synthesis/jobs` | Create a Nemotron synthesis job from `text`, `language`, and optional voice-name `voice` form fields |
 | `GET`  | `/api/jobs/{job_id}` | Get job status, progress, and kind-aware result metadata |
 | `GET`  | `/api/jobs/{job_id}/audio` | Serve a completed synthesis WAV inline; add `?download=1` for an attachment |
 
@@ -85,6 +86,9 @@ curl -X POST http://localhost:8080/api/jobs \
   -F "context_bias_enabled=true" \
   -F "context_bias=Chicago,Joplin,American Spirit" \
   -F "want_srt=true"
+
+# Inspect the loaded speech model's voices and languages (no bearer key needed)
+curl http://localhost:8080/api/synthesis/capabilities
 
 # Self-hosted Nemotron speech synthesis (empty voice selects the server default)
 curl -X POST http://localhost:8080/api/synthesis/jobs \
@@ -115,7 +119,7 @@ nemo-speech serve \
   --tokenizer-dir <dir>
 ```
 
-Check `nemo-speech model list` for the model identifiers available on your server. Synthesis uses WAV output and does not require FFmpeg.
+Check `nemo-speech model list` for the model identifiers available on your server. The app discovers the speech-capable inventory entry and caches its voice/language choices for 60 seconds. If discovery fails, the capabilities API reports synthesis as unavailable with static fallback choices; unknown choices are validated locally only after successful discovery. Voice values are names, never numeric speaker indices. Synthesis uses WAV output and does not require FFmpeg.
 
 The server must be reachable from the app container (for example over NetBird). The transcription model transcribes up to one hour per request, labels up to 8 speakers, accepts context terms as a prompt, and times every word. Recordings longer than 59 minutes are rejected for now.
 

@@ -2,6 +2,7 @@
 
 import io
 import os
+import re
 import wave
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
@@ -18,6 +19,73 @@ SYNTHESIS_LANGUAGES = (
     "en-US", "es-ES", "de-DE", "fr-FR", "it-IT", "vi-VN",
     "hi-IN", "ar-AE", "ar-SA", "ar-MSA", "ko-KR", "pt-BR",
 )
+
+
+@dataclass(frozen=True)
+class SynthesisCapabilities:
+    """Voice and language choices advertised by the loaded speech model."""
+
+    available: bool
+    discovered: bool
+    provider: str
+    model_id: str | None
+    voices: tuple[str, ...]
+    languages: tuple[str, ...]
+    default_language: str
+    max_chars: int
+
+
+def fallback_synthesis_capabilities(max_chars: int = SYNTHESIS_MAX_CHARS) -> SynthesisCapabilities:
+    """Return safe static choices when model discovery did not succeed."""
+    return SynthesisCapabilities(
+        available=False,
+        discovered=False,
+        provider="nemotron",
+        model_id=None,
+        voices=SYNTHESIS_VOICES,
+        languages=SYNTHESIS_LANGUAGES,
+        default_language="en-US",
+        max_chars=max_chars,
+    )
+
+
+def capabilities_from_model_inventory(
+    payload: object,
+    max_chars: int = SYNTHESIS_MAX_CHARS,
+) -> SynthesisCapabilities:
+    """Extract speech capabilities from a Nemotron model-inventory response."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+        raise ValueError("Nemotron model inventory is malformed.")
+    speech_models = [
+        model for model in payload["data"]
+        if isinstance(model, dict) and model.get("capability") == "speech"
+    ]
+    if not speech_models:
+        return fallback_synthesis_capabilities(max_chars)
+    model = speech_models[0]
+    model_id = model.get("id")
+    voices = model.get("voices")
+    languages = model.get("languages")
+    if (
+        not isinstance(model_id, str)
+        or not model_id.strip()
+        or not isinstance(voices, list)
+        or not all(isinstance(voice, str) and voice.strip() for voice in voices)
+        or not isinstance(languages, list)
+        or not languages
+        or not all(isinstance(language, str) and language.strip() for language in languages)
+    ):
+        raise ValueError("Nemotron speech model capabilities are malformed.")
+    return SynthesisCapabilities(
+        available=True,
+        discovered=True,
+        provider="nemotron",
+        model_id=model_id.strip(),
+        voices=tuple(voice.strip() for voice in voices),
+        languages=tuple(language.strip() for language in languages),
+        default_language="en-US",
+        max_chars=max_chars,
+    )
 
 
 @dataclass(frozen=True)
@@ -41,6 +109,10 @@ class SynthesisResult:
 
 class SynthesisProvider(ABC):
     """A source of speech synthesis for a caller-owned output path."""
+
+    async def capabilities(self) -> SynthesisCapabilities:
+        """Return unavailable fallback choices unless discovery is implemented."""
+        return fallback_synthesis_capabilities()
 
     @abstractmethod
     async def synthesize(self, request: SynthesisRequest) -> SynthesisResult:
@@ -107,7 +179,22 @@ class NemotronSynthesisProvider(SynthesisProvider):
                     timeout=timeout,
                 )
         self._operation = operation
+        self._base_url = base_url
+        self._api_key = api_key
         self._max_chars = max_chars
+
+    async def capabilities(self) -> SynthesisCapabilities:
+        """Read capabilities from the server's model inventory."""
+        try:
+            resolved_base_url = self._base_url() if callable(self._base_url) else self._base_url
+            resolved_api_key = self._api_key() if callable(self._api_key) else self._api_key
+            headers = {"Authorization": f"Bearer {resolved_api_key}"} if resolved_api_key else {}
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(f"{resolved_base_url}/models", headers=headers)
+            response.raise_for_status()
+            return capabilities_from_model_inventory(response.json(), self._max_chars)
+        except Exception:
+            return fallback_synthesis_capabilities(self._max_chars)
 
     async def synthesize(self, request: SynthesisRequest) -> SynthesisResult:
         text = request.text.strip()
@@ -115,6 +202,8 @@ class NemotronSynthesisProvider(SynthesisProvider):
             raise ValueError("Synthesis text must not be empty.")
         if len(text) > self._max_chars:
             raise ValueError(f"Synthesis text must be at most {self._max_chars} characters.")
+        if request.voice and re.fullmatch(r"[+-]?\d+", request.voice):
+            raise ValueError("Synthesis voice must be a name, not a numeric index.")
 
         audio = await self._operation(text, request.language, request.voice)
         if not audio.startswith(b"RIFF"):
