@@ -10,6 +10,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import main
+from transcription import MistralTranscriptionProvider
 
 
 class RecordingJob(dict[str, Any]):
@@ -69,9 +70,17 @@ def make_job(input_path: Path, **overrides: Any) -> RecordingJob:
     return RecordingJob(values)
 
 
-def run_job(job: RecordingJob) -> None:
+def run_job(
+    job: RecordingJob,
+    mistral_operation: Any = None,
+) -> None:
     main.JOBS["job-1"] = job
-    asyncio.run(main.process_job("job-1"))
+    provider = (
+        MistralTranscriptionProvider(operation=mistral_operation)
+        if mistral_operation is not None
+        else None
+    )
+    asyncio.run(main.process_job("job-1", provider))
 
 
 def stub_normalization(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -305,106 +314,6 @@ class TestLocalProviderCharacterization:
         assert job["input_path"] is None
 
 
-class TestMistralOperationCharacterization:
-    def test_word_granularity_maps_options_and_derives_requested_subtitles(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
-    ) -> None:
-        wav_path = tmp_path / "audio.wav"
-        wav_path.write_bytes(b"wav")
-        monkeypatch.setattr(main, "mistral_api_enabled", lambda: True)
-        operation_calls: list[tuple[Any, ...]] = []
-        words = [
-            {"word": "Hello", "start": 0.0, "end": 0.5},
-            {"word": "world", "start": 0.5, "end": 1.0},
-        ]
-
-        def fake_operation(*args: Any) -> dict[str, Any]:
-            operation_calls.append(args)
-            return {
-                "text": "  Primary text  ",
-                "language": "fr",
-                "segments": [{"words": words}],
-            }
-
-        monkeypatch.setattr(main, "_transcribe_mistral_wav_sync", fake_operation)
-
-        result = asyncio.run(main.transcribe_mistral_wav(
-            str(wav_path),
-            "de",
-            ["segment", "word"],
-            True,
-            True,
-            "New_York,Boston",
-        ))
-
-        assert operation_calls == [
-            (str(wav_path), "de", ["word"], True, "New_York,Boston")
-        ]
-        assert result == {
-            "text": "Primary text",
-            "language": "fr",
-            "word_timestamps": words,
-            "subtitle_segments": [
-                {"start": 0.0, "end": 1.0, "text": "Hello world"}
-            ],
-        }
-
-    def test_segment_granularity_maps_result_and_requested_language_fallback(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
-    ) -> None:
-        wav_path = tmp_path / "audio.wav"
-        wav_path.write_bytes(b"wav")
-        monkeypatch.setattr(main, "mistral_api_enabled", lambda: True)
-        operation_calls: list[tuple[Any, ...]] = []
-
-        def fake_operation(*args: Any) -> dict[str, Any]:
-            operation_calls.append(args)
-            return {
-                "text": " Segment text ",
-                "language": None,
-                "segments": [
-                    {
-                        "text": " A cue ",
-                        "start": "1.0",
-                        "end": "2.5",
-                        "speaker_id": "speaker-1",
-                    }
-                ],
-            }
-
-        monkeypatch.setattr(main, "_transcribe_mistral_wav_sync", fake_operation)
-
-        result = asyncio.run(main.transcribe_mistral_wav(
-            str(wav_path),
-            "auto",
-            ["segment"],
-            False,
-            False,
-            None,
-        ))
-
-        assert operation_calls == [
-            (str(wav_path), "auto", ["segment"], False, None)
-        ]
-        assert result == {
-            "text": "Segment text",
-            "language": "auto",
-            "word_timestamps": [],
-            "subtitle_segments": [
-                {
-                    "start": 1.0,
-                    "end": 2.5,
-                    "text": "A cue",
-                    "speaker_id": "speaker-1",
-                }
-            ],
-        }
-
-
 class TestMistralJobCharacterization:
     def test_successful_segment_fallback_preserves_primary_result(
         self,
@@ -414,8 +323,11 @@ class TestMistralJobCharacterization:
         input_path = tmp_path / "input.m4a"
         input_path.write_bytes(b"caller owned")
         normalized_paths = stub_normalization(monkeypatch)
-        primary_words = [{"word": "primary", "start": 0.0, "end": 0.5}]
-        fallback_cues = [{"start": 0.0, "end": 1.0, "text": "Fallback cue"}]
+        # Words without usable timing derive no cues, so the fallback runs.
+        primary_words = [{"word": "primary"}]
+        fallback_cues = [
+            {"start": 0.0, "end": 1.0, "text": "Fallback cue", "speaker_id": None}
+        ]
         operation_calls: list[tuple[Any, ...]] = []
         operation_states: list[tuple[Any, ...]] = []
         job = make_job(
@@ -428,26 +340,22 @@ class TestMistralJobCharacterization:
             context_bias="Focused_Words",
         )
 
-        async def fake_transcribe(*args: Any) -> dict[str, Any]:
+        def fake_operation(*args: Any) -> dict[str, Any]:
             operation_calls.append(args)
             operation_states.append((job["status"], job["progress"], job["message"]))
             if len(operation_calls) == 1:
                 return {
                     "text": "Primary text",
                     "language": "en",
-                    "word_timestamps": primary_words,
-                    "subtitle_segments": [],
+                    "segments": [{"words": primary_words}],
                 }
             return {
                 "text": "ignored fallback text",
                 "language": "ignored fallback language",
-                "word_timestamps": [{"word": "ignored"}],
-                "subtitle_segments": fallback_cues,
+                "segments": [{"text": "Fallback cue", "start": 0.0, "end": 1.0}],
             }
 
-        monkeypatch.setattr(main, "transcribe_mistral_wav", fake_transcribe)
-
-        run_job(job)
+        run_job(job, fake_operation)
 
         assert len(normalized_paths) == 1
         assert operation_calls == [
@@ -456,14 +364,12 @@ class TestMistralJobCharacterization:
                 "de",
                 ["word"],
                 True,
-                True,
                 "Focused_Words",
             ),
             (
                 normalized_paths[0],
                 "de",
                 ["segment"],
-                True,
                 True,
                 "Focused_Words",
             ),
@@ -494,7 +400,7 @@ class TestMistralJobCharacterization:
         input_path = tmp_path / "input.wav"
         input_path.write_bytes(b"caller owned")
         normalized_paths = stub_normalization(monkeypatch)
-        primary_words = [{"word": "kept", "start": 1.0, "end": 1.5}]
+        primary_words = [{"word": "kept"}]
         operation_count = 0
         job = make_job(
             input_path,
@@ -504,7 +410,7 @@ class TestMistralJobCharacterization:
             want_vtt=True,
         )
 
-        async def fake_transcribe(*args: Any) -> dict[str, Any]:
+        def fake_operation(*args: Any) -> dict[str, Any]:
             nonlocal operation_count
             operation_count += 1
             if operation_count == 2:
@@ -512,13 +418,10 @@ class TestMistralJobCharacterization:
             return {
                 "text": "Kept primary text",
                 "language": "es",
-                "word_timestamps": primary_words,
-                "subtitle_segments": [],
+                "segments": [{"words": primary_words}],
             }
 
-        monkeypatch.setattr(main, "transcribe_mistral_wav", fake_transcribe)
-
-        run_job(job)
+        run_job(job, fake_operation)
 
         assert operation_count == 2
         assert job["status"] == "completed"
@@ -534,16 +437,17 @@ class TestMistralJobCharacterization:
         assert job["input_path"] is None
 
     @pytest.mark.parametrize(
-        ("effective", "want_srt", "want_vtt", "primary_cues"),
+        ("effective", "want_srt", "want_vtt", "primary_segments", "primary_cues"),
         [
-            ([], False, False, []),
+            ([], False, False, [], []),
             (
                 ["word"],
                 True,
                 False,
+                [{"words": [{"word": "Existing cue", "start": 0.0, "end": 1.0}]}],
                 [{"start": 0.0, "end": 1.0, "text": "Existing cue"}],
             ),
-            (["segment"], False, True, []),
+            (["segment"], False, True, [], []),
         ],
         ids=("subtitles-not-requested", "cues-already-present", "segment-already-effective"),
     )
@@ -554,6 +458,7 @@ class TestMistralJobCharacterization:
         effective: list[str],
         want_srt: bool,
         want_vtt: bool,
+        primary_segments: list[dict[str, Any]],
         primary_cues: list[dict[str, Any]],
     ) -> None:
         input_path = tmp_path / "input.wav"
@@ -568,25 +473,21 @@ class TestMistralJobCharacterization:
             want_vtt=want_vtt,
         )
 
-        async def fake_transcribe(*args: Any) -> dict[str, Any]:
+        def fake_operation(*args: Any) -> dict[str, Any]:
             operation_calls.append(args)
             return {
                 "text": "Primary",
                 "language": "auto",
-                "word_timestamps": [],
-                "subtitle_segments": primary_cues,
+                "segments": primary_segments,
             }
 
-        monkeypatch.setattr(main, "transcribe_mistral_wav", fake_transcribe)
-
-        run_job(job)
+        run_job(job, fake_operation)
 
         assert operation_calls == [
             (
                 normalized_paths[0],
                 "auto",
                 effective,
-                want_srt or want_vtt,
                 False,
                 None,
             )
@@ -625,14 +526,12 @@ class TestMistralJobCharacterization:
             want_srt=True,
         )
 
-        async def fake_transcribe(*args: Any) -> dict[str, Any]:
+        def fake_operation(*args: Any) -> dict[str, Any]:
             nonlocal operation_count
             operation_count += 1
             raise exception
 
-        monkeypatch.setattr(main, "transcribe_mistral_wav", fake_transcribe)
-
-        run_job(job)
+        run_job(job, fake_operation)
 
         assert operation_count == 1
         assert job["status"] == "failed"

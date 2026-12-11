@@ -1,5 +1,4 @@
 import asyncio
-import importlib
 import logging
 import os
 import re
@@ -19,20 +18,18 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from transcription import (
-    _extract_subtitle_segments,
-    _extract_word_timestamps,
-    _subtitle_segments_from_words,
+    MISTRAL_API_BASE_URL,
+    MistralTranscriptionProvider,
+    TranscriptionRequest,
 )
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 VLLM_BASE_URL = os.environ.get("VLLM_BASE_URL", "http://vllm:8000/v1")
-MISTRAL_API_BASE_URL = os.environ.get("MISTRAL_API_BASE_URL", "https://api.mistral.ai/v1")
 MISTRAL_API_KEY = (os.environ.get("MISTRAL_API_KEY") or "").strip()
 
 LOCAL_MODEL_ID = "mistralai/Voxtral-Mini-3B-2507"
-MISTRAL_MODEL_ID = "voxtral-mini-2602"
 ALLOWED_LANGUAGES = {"auto", "en", "es", "fr", "de", "it", "pt", "nl", "hi"}
 ALLOWED_PROVIDERS = {"local", "mistral"}
 LOCAL_CHUNK_SECONDS = int(os.environ.get("LOCAL_CHUNK_SECONDS", str(8 * 60)))
@@ -222,220 +219,6 @@ async def transcribe_local_wav(wav_path: str, language: str) -> dict[str, Any]:
     }
 
 
-async def transcribe_mistral_wav(
-    wav_path: str,
-    language: str,
-    timestamp_granularities: list[str],
-    want_subtitles: bool,
-    diarize: bool,
-    context_bias: str | None,
-) -> dict[str, Any]:
-    if not mistral_api_enabled():
-        raise RuntimeError("Mistral API key not configured.")
-
-    effective_granularities: list[str] = []
-    if "word" in timestamp_granularities:
-        effective_granularities = ["word"]
-    elif "segment" in timestamp_granularities:
-        effective_granularities = ["segment"]
-
-    payload = await asyncio.get_running_loop().run_in_executor(
-        None,
-        _transcribe_mistral_wav_sync,
-        wav_path,
-        language,
-        effective_granularities,
-        diarize,
-        context_bias,
-    )
-    text = (payload.get("text") or "").strip()
-    has_word = "word" in effective_granularities
-    has_segment = "segment" in effective_granularities
-    words = _extract_word_timestamps(payload) if has_word else []
-    subtitle_segments = _extract_subtitle_segments(payload) if has_segment else []
-    if want_subtitles and not subtitle_segments and words:
-        subtitle_segments = _subtitle_segments_from_words(words)
-    return {
-        "text": text,
-        "language": payload.get("language") or language,
-        "word_timestamps": words,
-        "subtitle_segments": subtitle_segments,
-    }
-
-
-def _transcribe_mistral_wav_sync(
-    wav_path: str,
-    language: str,
-    timestamp_granularities: list[str],
-    diarize: bool,
-    context_bias: str | None,
-) -> dict[str, Any]:
-    sdk_client_cls: Any = None
-    try:
-        sdk_module = importlib.import_module("mistralai")
-        sdk_client_cls = getattr(sdk_module, "Mistral", None)
-    except Exception:
-        sdk_client_cls = None
-
-    if sdk_client_cls is not None:
-        client = sdk_client_cls(api_key=MISTRAL_API_KEY)
-
-        kwargs: dict[str, Any] = {
-            "model": MISTRAL_MODEL_ID,
-            "temperature": 0,
-        }
-        if language != "auto":
-            kwargs["language"] = language
-        if timestamp_granularities:
-            # Match documented SDK usage.
-            kwargs["timestamp_granularities"] = timestamp_granularities
-        if diarize:
-            kwargs["diarize"] = True
-        if context_bias:
-            kwargs["context_bias"] = context_bias
-
-        try:
-            sdk_error_cls = getattr(
-                importlib.import_module("mistralai.client.errors"), "SDKError", None
-            )
-        except Exception:
-            sdk_error_cls = None
-
-        _RETRYABLE_STATUS_CODES = {429, 502, 503, 504}
-        _RETRY_DELAYS = [4, 8, 16]
-
-        last_exc: Exception | None = None
-        transcription: Any = None
-        for attempt in range(len(_RETRY_DELAYS) + 1):
-            if attempt > 0:
-                delay = _RETRY_DELAYS[attempt - 1]
-                logging.getLogger(__name__).warning(
-                    "Mistral API transcription attempt %d failed, retrying in %ds...",
-                    attempt,
-                    delay,
-                )
-                time.sleep(delay)
-            try:
-                with open(wav_path, "rb") as f:
-                    transcription = client.audio.transcriptions.complete(
-                        file={"content": f, "file_name": "audio.wav"}, **kwargs
-                    )
-                last_exc = None
-                break
-            except httpx.TimeoutException as exc:
-                # Network-level timeout before any HTTP response
-                if attempt < len(_RETRY_DELAYS):
-                    last_exc = exc
-                    continue
-                raise RuntimeError(
-                    f"Mistral API transcription failed (SDK, network timeout): {exc}"
-                ) from exc
-            except Exception as exc:
-                # Check if this is an SDKError with a retryable status code
-                if (
-                    sdk_error_cls is not None
-                    and isinstance(exc, sdk_error_cls)
-                    and getattr(exc, "status_code", None) in _RETRYABLE_STATUS_CODES
-                    and attempt < len(_RETRY_DELAYS)
-                ):
-                    last_exc = exc
-                    continue
-                raise RuntimeError(
-                    f"Mistral API transcription failed (SDK): {exc}"
-                ) from exc
-
-        if last_exc is not None:
-            raise RuntimeError(
-                f"Mistral API transcription failed (SDK, retries exhausted): {last_exc}"
-            ) from last_exc
-
-        if hasattr(transcription, "model_dump"):
-            return transcription.model_dump()
-        if isinstance(transcription, dict):
-            return transcription
-        return {
-            "text": getattr(transcription, "text", "") or "",
-            "language": getattr(transcription, "language", None),
-            "segments": getattr(transcription, "segments", []) or [],
-        }
-
-    # Fallback: direct HTTP call if SDK import is unavailable.
-    data: list[tuple[str, str]] = [
-        ("model", MISTRAL_MODEL_ID),
-        ("temperature", "0"),
-    ]
-    if language != "auto":
-        data.append(("language", language))
-    for granularity in timestamp_granularities:
-        data.append(("timestamp_granularities", granularity))
-    if diarize:
-        data.append(("diarize", "true"))
-    if context_bias:
-        data.append(("context_bias", context_bias))
-
-    _RETRYABLE_STATUS_CODES = {429, 502, 503, 504}
-    _RETRY_DELAYS = [4, 8, 16]
-
-    headers = {"Authorization": f"Bearer {MISTRAL_API_KEY}"}
-    last_exc: Exception | None = None
-    resp: httpx.Response | None = None
-
-    for attempt in range(len(_RETRY_DELAYS) + 1):
-        if attempt > 0:
-            delay = _RETRY_DELAYS[attempt - 1]
-            logging.getLogger(__name__).warning(
-                "Mistral API transcription attempt %d failed, retrying in %ds...",
-                attempt,
-                delay,
-            )
-            time.sleep(delay)
-        try:
-            with httpx.Client(timeout=600.0) as client:
-                with open(wav_path, "rb") as f:
-                    files: list[tuple[str, Any]] = [
-                        *[(k, (None, v)) for (k, v) in data],
-                        ("file", ("audio.wav", f, "audio/wav")),
-                    ]
-                    resp = client.post(
-                        f"{MISTRAL_API_BASE_URL}/audio/transcriptions",
-                        headers=headers,
-                        files=files,
-                    )
-        except httpx.TimeoutException as exc:
-            if attempt < len(_RETRY_DELAYS):
-                last_exc = exc
-                continue
-            raise RuntimeError(
-                f"Mistral API transcription failed (httpx, timeout): {exc}"
-            ) from exc
-        except Exception as exc:
-            raise RuntimeError(
-                f"Mistral API transcription failed (httpx): {exc}"
-            ) from exc
-
-        if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < len(_RETRY_DELAYS):
-            last_exc = RuntimeError(f"HTTP {resp.status_code}")
-            continue
-
-        break
-
-    if resp is None:
-        raise RuntimeError(
-            f"Mistral API transcription failed (httpx, retries exhausted): {last_exc}"
-        ) from last_exc
-
-    if resp.status_code != 200:
-        detail = resp.text
-        try:
-            payload = resp.json()
-            detail = payload.get("message") or payload.get("detail") or detail
-        except Exception:
-            pass
-        raise RuntimeError(f"Mistral API transcription failed: {detail}")
-
-    return resp.json()
-
-
 def queue_position(job_id: str) -> int | None:
     job = JOBS.get(job_id)
     if not job or job["status"] != "queued":
@@ -491,8 +274,16 @@ def serialize_job(job_id: str) -> dict[str, Any]:
     }
 
 
-async def process_job(job_id: str) -> None:
+async def process_job(
+    job_id: str,
+    mistral_provider: MistralTranscriptionProvider | None = None,
+) -> None:
     job = JOBS[job_id]
+    if mistral_provider is None:
+        mistral_provider = MistralTranscriptionProvider(
+            api_key=MISTRAL_API_KEY,
+            base_url=MISTRAL_API_BASE_URL,
+        )
     in_path = job["input_path"]
     language = job["language"]
 
@@ -508,32 +299,21 @@ async def process_job(job_id: str) -> None:
         job["progress"] = 65
         if job["provider"] == "mistral":
             job["message"] = "Transcribing with Mistral API"
-            effective: list[str] = job.get("timestamp_granularities_effective") or []
-            want_subtitles = bool(job.get("want_srt") or job.get("want_vtt"))
-            result = await transcribe_mistral_wav(
-                wav_path,
-                language,
-                effective,
-                want_subtitles,
-                bool(job.get("diarize")),
-                job.get("context_bias"),
+            request = TranscriptionRequest(
+                normalized_wav_path=wav_path,
+                language=language,
+                timestamp_granularities=tuple(job.get("timestamp_granularities_effective") or ()),
+                want_subtitles=bool(job.get("want_srt") or job.get("want_vtt")),
+                diarize=bool(job.get("diarize")),
+                context_bias=job.get("context_bias"),
             )
-
-            # If subtitles were requested but word-only granularity produced no
-            # usable cues, perform a secondary segment-timestamp request for cues.
-            if want_subtitles and not result.get("subtitle_segments") and "segment" not in effective:
-                try:
-                    segment_result = await transcribe_mistral_wav(
-                        wav_path,
-                        language,
-                        ["segment"],
-                        True,
-                        bool(job.get("diarize")),
-                        job.get("context_bias"),
-                    )
-                    result["subtitle_segments"] = segment_result.get("subtitle_segments") or []
-                except Exception as fallback_exc:
-                    logger.warning("Segment timestamp fallback failed: %s", fallback_exc)
+            mistral_result = await mistral_provider.transcribe(request)
+            result = {
+                "text": mistral_result.text,
+                "language": mistral_result.language,
+                "word_timestamps": mistral_result.word_timestamps,
+                "subtitle_segments": mistral_result.subtitle_segments,
+            }
         else:
             duration = wav_duration_seconds(wav_path)
             chunk_ranges = build_chunk_ranges(
