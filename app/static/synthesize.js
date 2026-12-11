@@ -24,12 +24,12 @@ let synthesisMaxChars = null;
 
 function validateText() {
   const text = synthesisText.value.trim();
-  const count = text.length;
+  const count = synthesisText.value.length;
   let error = '';
   if (!text) {
     error = 'Enter some text to synthesize.';
-  } else if (synthesisMaxChars !== null && count > synthesisMaxChars) {
-    error = `Text is ${count} characters; the maximum is ${synthesisMaxChars}.`;
+  } else if (synthesisMaxChars !== null && text.length > synthesisMaxChars) {
+    error = `Text is ${text.length} characters; the maximum is ${synthesisMaxChars}.`;
   }
   return { text, count, error };
 }

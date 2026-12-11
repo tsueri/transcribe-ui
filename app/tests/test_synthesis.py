@@ -113,6 +113,10 @@ def test_invalid_wav_is_rejected_without_writing_output(audio: bytes, tmp_path: 
 
 
 class TestServerCall:
+    @pytest.fixture(autouse=True)
+    def _mock_httpx(self, mock_httpx: Any) -> None:
+        self.mock_httpx = mock_httpx
+
     def run_provider(
         self,
         tmp_path: Path,
@@ -121,23 +125,14 @@ class TestServerCall:
         voice: str = "Aria",
         api_key: str = "secret",
     ) -> SynthesisResult:
-        real_client = httpx.AsyncClient
-
-        def client_factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-            return real_client(transport=httpx.MockTransport(handler), **kwargs)
-
         provider = NemotronSynthesisProvider(
             base_url="http://ai01.test:8080/v1",
             api_key=api_key,
         )
-        original = synthesis.httpx.AsyncClient
-        synthesis.httpx.AsyncClient = client_factory  # type: ignore[misc]
-        try:
-            return asyncio.run(provider.synthesize(SynthesisRequest(
-                " Hello world. ", "en-US", voice, str(tmp_path / "speech.wav"),
-            )))
-        finally:
-            synthesis.httpx.AsyncClient = original  # type: ignore[misc]
+        self.mock_httpx(handler)
+        return asyncio.run(provider.synthesize(SynthesisRequest(
+            " Hello world. ", "en-US", voice, str(tmp_path / "speech.wav"),
+        )))
 
     def test_request_body_and_wav_response(self, tmp_path: Path) -> None:
         seen: dict[str, Any] = {}
@@ -198,7 +193,7 @@ class TestServerCall:
         assert not (tmp_path / "speech.wav").exists()
 
 
-def test_model_inventory_discovers_the_loaded_speech_model() -> None:
+def test_model_inventory_discovers_the_loaded_speech_model(mock_httpx: Any) -> None:
     seen: dict[str, Any] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -215,22 +210,13 @@ def test_model_inventory_discovers_the_loaded_speech_model() -> None:
             },
         ]})
 
-    real_client = httpx.AsyncClient
-
-    def client_factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        return real_client(transport=httpx.MockTransport(handler), **kwargs)
-
     provider = NemotronSynthesisProvider(
         base_url="http://ai01.test:8080/v1",
         api_key="inventory-secret",
         max_chars=4321,
     )
-    original = synthesis.httpx.AsyncClient
-    synthesis.httpx.AsyncClient = client_factory  # type: ignore[misc]
-    try:
-        capabilities = asyncio.run(provider.capabilities())
-    finally:
-        synthesis.httpx.AsyncClient = original  # type: ignore[misc]
+    mock_httpx(handler)
+    capabilities = asyncio.run(provider.capabilities())
 
     assert seen == {
         "method": "GET",
@@ -257,22 +243,14 @@ def test_model_inventory_discovers_the_loaded_speech_model() -> None:
 ])
 def test_inventory_failure_or_no_speech_model_returns_unavailable_fallback(
     response: httpx.Response,
+    mock_httpx: Any,
 ) -> None:
     def handler(_request: httpx.Request) -> httpx.Response:
         return response
 
-    real_client = httpx.AsyncClient
-
-    def client_factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        return real_client(transport=httpx.MockTransport(handler), **kwargs)
-
     provider = NemotronSynthesisProvider(base_url="http://ai01.test:8080/v1", max_chars=2222)
-    original = synthesis.httpx.AsyncClient
-    synthesis.httpx.AsyncClient = client_factory  # type: ignore[misc]
-    try:
-        capabilities = asyncio.run(provider.capabilities())
-    finally:
-        synthesis.httpx.AsyncClient = original  # type: ignore[misc]
+    mock_httpx(handler)
+    capabilities = asyncio.run(provider.capabilities())
 
     assert capabilities == synthesis.fallback_synthesis_capabilities(2222)
     assert capabilities.available is False

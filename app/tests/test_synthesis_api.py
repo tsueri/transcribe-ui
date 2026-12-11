@@ -168,6 +168,7 @@ def test_capabilities_are_refreshed_after_the_cache_expires(
 def test_health_reuses_one_inventory_request_for_synthesis_fields(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
+    mock_httpx: Any,
 ) -> None:
     requests: list[httpx.Request] = []
 
@@ -183,12 +184,7 @@ def test_health_reuses_one_inventory_request_for_synthesis_fields(
             },
         ]})
 
-    real_client = httpx.AsyncClient
-
-    def client_factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        return real_client(transport=httpx.MockTransport(handler), **kwargs)
-
-    monkeypatch.setattr(main.httpx, "AsyncClient", client_factory)
+    mock_httpx(handler)
     monkeypatch.setattr(main, "NEMOTRON_API_KEY", "health-secret")
 
     response = client.get("/health")
@@ -202,6 +198,66 @@ def test_health_reuses_one_inventory_request_for_synthesis_fields(
     assert response.json()["nemotron_tts_available"] is True
     assert response.json()["nemotron_tts_model"] == "magpietts-multilingual"
     assert "health-secret" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("inventory_response", "reachable", "tts_available", "error"),
+    [
+        (httpx.Response(401, json={"detail": "unauthorized"}), False, False, "API key rejected"),
+        (httpx.Response(503, json={"detail": "busy"}), False, False, None),
+        (httpx.Response(200, content=b"not-json"), True, False, None),
+        (httpx.Response(200, json={"data": [{"id": "asr", "capability": "transcription"}]}), True, False, None),
+    ],
+)
+def test_health_reports_reachability_separately_from_synthesis_availability(
+    client: TestClient,
+    mock_httpx: Any,
+    inventory_response: httpx.Response,
+    reachable: bool,
+    tts_available: bool,
+    error: str | None,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return inventory_response
+
+    mock_httpx(handler)
+
+    payload = client.get("/health").json()
+
+    assert len(requests) == 1
+    assert payload["nemotron_reachable"] is reachable
+    assert payload["nemotron_tts_available"] is tts_available
+    assert payload["nemotron_tts_model"] is None
+    assert payload.get("nemotron_error") == error
+
+
+def test_unreachable_inventory_is_reported_by_health(
+    client: TestClient,
+    mock_httpx: Any,
+) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("no route to host")
+
+    mock_httpx(handler)
+
+    payload = client.get("/health").json()
+
+    assert payload["nemotron_reachable"] is False
+    assert payload["nemotron_tts_available"] is False
+    assert "no route to host" in payload["nemotron_error"]
+
+
+def test_legacy_queued_transcription_counts_toward_the_transcription_cap(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(main, "MAX_QUEUED_JOBS", 1)
+    main.JOBS["legacy"] = {"status": "queued", "created_seq": 1, "provider": "nemotron"}
+
+    assert create_synthesis(client).status_code == 202
+    assert create_transcription(client).status_code == 429
 
 
 def test_create_synthesis_job_returns_shareable_urls_and_polls_without_source_text(

@@ -101,8 +101,11 @@ function completedTranscription(id = 'source-1') {
   };
 }
 
-function loadJobsScript({ fetch, jobId = 'source-1' }) {
+function loadJobsScript({ fetch, jobId = 'source-1', now = Date.now() }) {
   const elements = new Map();
+  const intervals = new Map();
+  const clearedIntervals = [];
+  let nextInterval = 1;
   const document = {
     getElementById(id) {
       if (!elements.has(id)) elements.set(id, new FakeElement());
@@ -113,17 +116,32 @@ function loadJobsScript({ fetch, jobId = 'source-1' }) {
   const context = {
     Blob,
     URL,
-    clearInterval() {},
+    Date: { now: () => now },
+    clearInterval(handle) {
+      clearedIntervals.push(handle);
+      intervals.delete(handle);
+    },
     console,
     document,
     fetch,
     navigator: { clipboard: { writeText: async () => {} } },
-    setInterval: () => 1,
+    setInterval(callback, milliseconds) {
+      const handle = nextInterval++;
+      intervals.set(handle, { callback, milliseconds });
+      return handle;
+    },
     window: { location: { pathname: `/jobs/${jobId}` } },
   };
   document.getElementById('speak-transcript').classList.add('hidden');
   vm.runInNewContext(fs.readFileSync(path.join(STATIC_DIR, 'jobs.js'), 'utf8'), context);
-  return { context, document, elements };
+  return {
+    context,
+    document,
+    elements,
+    intervals,
+    clearedIntervals,
+    advanceTime(milliseconds) { now += milliseconds; },
+  };
 }
 
 function loadSynthesisScript({ fetch, search = '' }) {
@@ -145,10 +163,21 @@ function loadSynthesisScript({ fetch, search = '' }) {
       this.fields.push([name, value]);
     }
   }
+  class FakeFileReader {
+    addEventListener(type, listener) {
+      this[type] = listener;
+    }
+
+    readAsText(file) {
+      this.result = file.contents;
+      this.load();
+    }
+  }
   const context = {
     console,
     document,
     fetch,
+    FileReader: FakeFileReader,
     FormData: FakeFormData,
     URLSearchParams,
     window: {
@@ -250,6 +279,116 @@ test('speak action stays hidden for unavailable synthesis, incomplete jobs, and 
       assert.equal(elements.get('speak-transcript').classList.contains('hidden'), true);
     });
   }
+});
+
+test('text files load locally into the editable form without an upload request', async () => {
+  const requests = [];
+  const { elements } = loadSynthesisScript({
+    async fetch(url) {
+      requests.push(url);
+      if (url === '/api/synthesis/capabilities') return availableCapabilities();
+      throw new Error(`Unexpected fetch: ${url}`);
+    },
+  });
+  await flush();
+
+  const fileInput = elements.get('synthesis-file');
+  fileInput.files = [{ name: 'notes.md', contents: '  Local document.  ' }];
+  fileInput.listeners.get('change')();
+
+  assert.equal(elements.get('synthesis-text').value, '  Local document.  ');
+  assert.equal(elements.get('synthesis-char-counter').textContent, '19 / 10000 characters');
+  assert.equal(elements.get('synthesize-btn').disabled, false);
+  assert.equal(fileInput.value, '');
+  assert.deepEqual(requests, ['/api/synthesis/capabilities']);
+});
+
+test('unsupported files show an error without replacing the current text', async () => {
+  const { elements } = loadSynthesisScript({
+    async fetch(url) {
+      if (url === '/api/synthesis/capabilities') return availableCapabilities();
+      throw new Error(`Unexpected fetch: ${url}`);
+    },
+  });
+  await flush();
+
+  const text = elements.get('synthesis-text');
+  text.value = 'Keep this text.';
+  const fileInput = elements.get('synthesis-file');
+  fileInput.files = [{ name: 'recording.wav', contents: 'not text' }];
+  fileInput.listeners.get('change')();
+
+  assert.equal(text.value, 'Keep this text.');
+  assert.equal(fileInput.value, '');
+  assert.equal(elements.get('error-message').textContent, 'Choose a .txt or .md text file.');
+  assert.equal(elements.get('error-section').classList.contains('hidden'), false);
+});
+
+test('elapsed synthesis time comes from creation time, ticks, and stops on completion', async () => {
+  const now = 120000;
+  let job = {
+    id: 'source-1',
+    kind: 'synthesize',
+    status: 'processing',
+    progress: 30,
+    message: 'Synthesizing',
+    provider: 'nemotron',
+    created_at: 100,
+    queue_name: 'nemotron-tts',
+    synthesis: {},
+  };
+  const { elements, intervals, clearedIntervals, advanceTime } = loadJobsScript({
+    now,
+    async fetch(url) {
+      if (url === '/health') return response(200, {});
+      if (url === '/api/jobs/source-1') return response(200, job);
+      throw new Error(`Unexpected fetch: ${url}`);
+    },
+  });
+  await flush();
+
+  const elapsed = elements.get('elapsed-label');
+  assert.equal(elapsed.textContent, 'Elapsed: 20s (includes queue time)');
+  const elapsedTimer = [...intervals.values()].find(timer => timer.milliseconds === 1000);
+  assert.ok(elapsedTimer);
+
+  advanceTime(5000);
+  elapsedTimer.callback();
+  assert.equal(elapsed.textContent, 'Elapsed: 25s (includes queue time)');
+
+  job = { ...job, status: 'completed', progress: 100 };
+  const pollTimer = [...intervals.values()].find(timer => timer.milliseconds === 2000);
+  assert.ok(pollTimer);
+  await pollTimer.callback();
+  assert.ok(clearedIntervals.length > 0);
+  assert.equal(elapsed.textContent, '');
+  assert.equal(elapsed.classList.contains('hidden'), true);
+});
+
+test('character counter reflects entered whitespace while submission validation uses trimmed text', async () => {
+  const { elements } = loadSynthesisScript({
+    async fetch(url) {
+      if (url === '/api/synthesis/capabilities') return availableCapabilities();
+      throw new Error(`Unexpected fetch: ${url}`);
+    },
+  });
+  await flush();
+
+  const text = elements.get('synthesis-text');
+  const counter = elements.get('synthesis-char-counter');
+  const submitButton = elements.get('synthesize-btn');
+  const input = text.listeners.get('input');
+
+  text.value = '  Hello.  ';
+  input();
+  assert.equal(counter.textContent, '10 / 10000 characters');
+  assert.equal(submitButton.disabled, false);
+
+  text.value = ' \n\t ';
+  input();
+  assert.equal(counter.textContent, '4 / 10000 characters');
+  assert.equal(submitButton.disabled, true);
+  assert.equal(elements.get('synthesis-validation').textContent, 'Enter some text to synthesize.');
 });
 
 test('transcript prefill strips only line-leading labels and remains editable for submission', async () => {

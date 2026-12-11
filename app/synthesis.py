@@ -88,6 +88,39 @@ def capabilities_from_model_inventory(
     )
 
 
+async def request_model_inventory(base_url: str, api_key: str) -> httpx.Response:
+    """Fetch the authenticated Nemotron model inventory with one request."""
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        return await client.get(f"{base_url}/models", headers=headers)
+
+
+def capabilities_from_inventory_response(
+    response: httpx.Response,
+    max_chars: int = SYNTHESIS_MAX_CHARS,
+) -> SynthesisCapabilities:
+    """Parse a model-inventory HTTP response; raises when it is not usable."""
+    response.raise_for_status()
+    return capabilities_from_model_inventory(response.json(), max_chars)
+
+
+class SynthesisValidationError(ValueError):
+    """The caller supplied text or a voice that cannot be synthesized."""
+
+
+def normalize_synthesis_input(text: str, voice: str, max_chars: int) -> tuple[str, str]:
+    """Return trimmed text and voice, or raise ``SynthesisValidationError``."""
+    text = text.strip()
+    voice = voice.strip()
+    if not text:
+        raise SynthesisValidationError("Synthesis text must not be empty.")
+    if len(text) > max_chars:
+        raise SynthesisValidationError(f"Synthesis text must be at most {max_chars} characters.")
+    if voice and re.fullmatch(r"[+-]?\d+", voice):
+        raise SynthesisValidationError("Synthesis voice must be a name, not a numeric index.")
+    return text, voice
+
+
 @dataclass(frozen=True)
 class SynthesisRequest:
     """Text to synthesize into a caller-owned WAV file."""
@@ -188,24 +221,15 @@ class NemotronSynthesisProvider(SynthesisProvider):
         try:
             resolved_base_url = self._base_url() if callable(self._base_url) else self._base_url
             resolved_api_key = self._api_key() if callable(self._api_key) else self._api_key
-            headers = {"Authorization": f"Bearer {resolved_api_key}"} if resolved_api_key else {}
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                response = await client.get(f"{resolved_base_url}/models", headers=headers)
-            response.raise_for_status()
-            return capabilities_from_model_inventory(response.json(), self._max_chars)
+            response = await request_model_inventory(resolved_base_url, resolved_api_key)
+            return capabilities_from_inventory_response(response, self._max_chars)
         except Exception:
             return fallback_synthesis_capabilities(self._max_chars)
 
     async def synthesize(self, request: SynthesisRequest) -> SynthesisResult:
-        text = request.text.strip()
-        if not text:
-            raise ValueError("Synthesis text must not be empty.")
-        if len(text) > self._max_chars:
-            raise ValueError(f"Synthesis text must be at most {self._max_chars} characters.")
-        if request.voice and re.fullmatch(r"[+-]?\d+", request.voice):
-            raise ValueError("Synthesis voice must be a name, not a numeric index.")
+        text, voice = normalize_synthesis_input(request.text, request.voice, self._max_chars)
 
-        audio = await self._operation(text, request.language, request.voice)
+        audio = await self._operation(text, request.language, voice)
         if not audio.startswith(b"RIFF"):
             raise RuntimeError("Nemotron synthesis returned a non-WAV response.")
         try:
