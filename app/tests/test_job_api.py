@@ -16,7 +16,7 @@ import main
 @pytest.fixture
 def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setattr(main, "JOBS", {})
-    for name in ("LOCAL_JOB_QUEUE", "NEMOTRON_JOB_QUEUE", "EXTERNAL_JOB_QUEUE"):
+    for name in ("NEMOTRON_JOB_QUEUE", "EXTERNAL_JOB_QUEUE"):
         monkeypatch.setattr(main, name, asyncio.Queue())
     monkeypatch.setattr(main, "MISTRAL_API_KEY", "key")
     monkeypatch.setattr(main, "NEMOTRON_BASE_URL", "http://ai01.test:8080/v1")
@@ -52,7 +52,7 @@ class TestNemotronJobs:
         assert job["diarize"] is True
         assert job["context_terms"] == ("Quivello", "Alder Creek")
         assert main.NEMOTRON_JOB_QUEUE.qsize() == 1
-        assert main.LOCAL_JOB_QUEUE.qsize() == 0
+        assert main.EXTERNAL_JOB_QUEUE.qsize() == 0
 
     def test_diarize_alone_requests_segment_timing(self, client: TestClient) -> None:
         post_job(client, "nemotron", diarize="true")
@@ -126,21 +126,46 @@ class TestMistralJobs:
         assert response.status_code == 400
 
 
-class TestLocalJobs:
-    def test_options_are_ignored_for_the_local_provider(self, client: TestClient) -> None:
-        response = post_job(client, "local", word_timestamps="true", diarize="true", want_srt="true")
+class TestProviderSelection:
+    def test_omitted_provider_prefers_nemotron(self, client: TestClient) -> None:
+        response = client.post(
+            "/api/jobs", files={"file": ("a.wav", b"RIFFfake", "audio/wav")}, data={"language": "de"},
+        )
 
         assert response.status_code == 202
-        job = only_job()
-        assert job["timestamp_granularities_effective"] == []
-        assert job["diarize"] is False
-        assert main.LOCAL_JOB_QUEUE.qsize() == 1
+        assert only_job()["provider"] == "nemotron"
+
+    def test_omitted_provider_falls_back_to_mistral(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(main, "NEMOTRON_BASE_URL", "")
+
+        response = client.post("/api/jobs", files={"file": ("a.wav", b"RIFFfake", "audio/wav")})
+
+        assert response.status_code == 202
+        assert only_job()["provider"] == "mistral"
+
+    def test_no_configured_provider_is_a_service_error(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(main, "NEMOTRON_BASE_URL", "")
+        monkeypatch.setattr(main, "MISTRAL_API_KEY", "")
+
+        response = client.post("/api/jobs", files={"file": ("a.wav", b"RIFFfake", "audio/wav")})
+
+        assert response.status_code == 503
+        assert "No transcription provider" in response.json()["detail"]
+
+    def test_local_provider_no_longer_exists(self, client: TestClient) -> None:
+        response = post_job(client, "local")
+
+        assert response.status_code == 400
+        assert main.JOBS == {}
 
 
-def test_health_reports_nemotron_configuration(
+def test_health_reports_provider_configuration(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(main, "VLLM_BASE_URL", "http://127.0.0.1:1/v1")
     monkeypatch.setattr(main, "NEMOTRON_BASE_URL", "http://127.0.0.1:1/v1")
 
     data = client.get("/health").json()
@@ -149,3 +174,5 @@ def test_health_reports_nemotron_configuration(
     assert data["nemotron_reachable"] is False
     assert data["mistral_api_enabled"] is True
     assert data["mistral_word_timestamps"] is False
+    assert data["providers_configured"] == ["mistral", "nemotron"]
+    assert "vllm_reachable" not in data

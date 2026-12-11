@@ -18,7 +18,7 @@ from transcription import (
     ChunkProgressCallback,
     ChunkProgressEvent,
     ChunkStarted,
-    LocalTranscriptionProvider,
+    NemotronTranscriptionProvider,
     MistralTranscriptionProvider,
     NemotronTranscriptionProvider,
     TranscriptionProvider,
@@ -118,7 +118,7 @@ def make_job(input_path: Path, **overrides: Any) -> RecordingJob:
     values: dict[str, Any] = {
         "input_path": str(input_path),
         "language": "auto",
-        "provider": "local",
+        "provider": "nemotron",
         "status": "queued",
         "progress": 5,
         "message": "Queued",
@@ -149,12 +149,12 @@ def make_input(tmp_path: Path) -> Path:
 
 def run_job(
     job: RecordingJob,
-    local: TranscriptionProvider | None = None,
+    nemotron: TranscriptionProvider | None = None,
     mistral: TranscriptionProvider | None = None,
 ) -> None:
     main.JOBS["job-1"] = job
     providers = {
-        "local": local or FakeProvider(),
+        "nemotron": nemotron or FakeProvider(),
         "mistral": mistral or FakeProvider(),
     }
     asyncio.run(main.process_job("job-1", providers))
@@ -175,7 +175,7 @@ def progress_states(job: RecordingJob) -> list[tuple[int, int, int, int]]:
 class TestProviderSelection:
     @pytest.mark.parametrize(
         ("provider_name", "other_name"),
-        [("local", "mistral"), ("mistral", "local")],
+        [("nemotron", "mistral"), ("mistral", "nemotron")],
     )
     def test_job_provider_selects_the_mapped_adapter(
         self,
@@ -185,7 +185,7 @@ class TestProviderSelection:
         other_name: str,
     ) -> None:
         job = make_job(make_input(tmp_path), provider=provider_name)
-        providers = {"local": FakeProvider(), "mistral": FakeProvider()}
+        providers = {"nemotron": FakeProvider(), "mistral": FakeProvider()}
         main.JOBS["job-1"] = job
 
         asyncio.run(main.process_job("job-1", providers))
@@ -251,18 +251,18 @@ class TestRequestMapping:
 
         assert mistral.requests[0].want_subtitles is True
 
-    def test_local_job_maps_normalized_wav_and_language_only(
+    def test_plain_job_maps_normalized_wav_and_language_only(
         self, normalized_paths: list[str], tmp_path: Path
     ) -> None:
-        job = make_job(make_input(tmp_path), provider="local", language="fr")
-        local = FakeProvider()
+        job = make_job(make_input(tmp_path), provider="nemotron", language="fr")
+        nemotron = FakeProvider()
 
-        run_job(job, local=local)
+        run_job(job, nemotron=nemotron)
 
-        assert local.requests == [
+        assert nemotron.requests == [
             TranscriptionRequest(normalized_wav_path=normalized_paths[0], language="fr")
         ]
-        assert local.wav_bytes == [b"normalized audio"]
+        assert nemotron.wav_bytes == [b"normalized audio"]
 
 
 class TestProgressTranslation:
@@ -286,7 +286,7 @@ class TestProgressTranslation:
         self, normalized_paths: list[str], tmp_path: Path
     ) -> None:
         job = make_job(make_input(tmp_path))
-        local = FakeProvider(
+        nemotron = FakeProvider(
             events=(
                 ChunkingStarted(total_chunks=1),
                 ChunkStarted(index=1, total_chunks=1),
@@ -295,11 +295,11 @@ class TestProgressTranslation:
             job=job,
         )
 
-        run_job(job, local=local)
+        run_job(job, nemotron=nemotron)
 
-        assert local.states == [
-            ("Normalizing audio", 65, 0, 0, 0),
-            ("Normalizing audio", 65, 1, 0, 0),
+        assert nemotron.states == [
+            ("Transcribing with Nemotron", 65, 0, 0, 0),
+            ("Transcribing with Nemotron", 65, 1, 0, 0),
             ("Transcribing chunk 1/1", 65, 1, 0, 1),
             ("Transcribing chunk 1/1", 95, 1, 1, 1),
         ]
@@ -333,11 +333,11 @@ class TestProgressTranslation:
             events.append(ChunkStarted(index=index, total_chunks=total))
             events.append(ChunkCompleted(index=index, total_chunks=total))
         job = make_job(make_input(tmp_path))
-        local = FakeProvider(events=tuple(events), job=job)
+        nemotron = FakeProvider(events=tuple(events), job=job)
 
-        run_job(job, local=local)
+        run_job(job, nemotron=nemotron)
 
-        started = [state for state in local.states if state[0].startswith("Transcribing")]
+        started = [state for state in nemotron.states if state[0].startswith("Transcribing chunk")]
         assert [state[0] for state in started[::2]] == [
             f"Transcribing chunk {i}/{total}" for i in range(1, total + 1)
         ]
@@ -376,13 +376,13 @@ class TestResultMapping:
         assert job["subtitle_segments"] == cues
         assert job["error"] is None
 
-    def test_local_result_maps_text_and_language_with_empty_timing(
+    def test_plain_result_maps_text_and_language_with_empty_timing(
         self, normalized_paths: list[str], tmp_path: Path
     ) -> None:
         job = make_job(make_input(tmp_path))
-        local = FakeProvider(result=TranscriptionResult(text="hello", language="es"))
+        nemotron = FakeProvider(result=TranscriptionResult(text="hello", language="es"))
 
-        run_job(job, local=local)
+        run_job(job, nemotron=nemotron)
 
         assert job["result_text"] == "hello"
         assert job["detected_language"] == "es"
@@ -426,20 +426,20 @@ class TestFailurePropagation:
         self, normalized_paths: list[str], tmp_path: Path
     ) -> None:
         job = make_job(make_input(tmp_path))
-        local = FakeProvider(
+        nemotron = FakeProvider(
             events=(
                 ChunkingStarted(total_chunks=2),
                 ChunkStarted(index=1, total_chunks=2),
                 ChunkCompleted(index=1, total_chunks=2),
                 ChunkStarted(index=2, total_chunks=2),
             ),
-            error=RuntimeError("  vLLM transcription failed: unavailable  \n"),
+            error=RuntimeError("  Nemotron transcription failed: unavailable  \n"),
         )
 
-        run_job(job, local=local)
+        run_job(job, nemotron=nemotron)
 
         assert job["status"] == "failed"
-        assert job["error"] == "vLLM transcription failed: unavailable"
+        assert job["error"] == "Nemotron transcription failed: unavailable"
         assert job["chunks_total"] == 2
         assert job["chunks_completed"] == 1
         assert job["current_chunk_index"] == 2
@@ -465,11 +465,11 @@ class TestFailurePropagation:
 
         monkeypatch.setattr(main, "normalize_audio", failing_normalize)
         job = make_job(input_path)
-        local = FakeProvider()
+        nemotron = FakeProvider()
 
-        run_job(job, local=local)
+        run_job(job, nemotron=nemotron)
 
-        assert local.requests == []
+        assert nemotron.requests == []
         assert job["status"] == "failed"
         assert job["error"] == "ffmpeg failed"
         assert not input_path.exists()
@@ -482,11 +482,11 @@ class TestCallerOwnedCleanup:
     ) -> None:
         input_path = make_input(tmp_path)
         job = make_job(input_path)
-        local = FakeProvider()
+        nemotron = FakeProvider()
 
-        run_job(job, local=local)
+        run_job(job, nemotron=nemotron)
 
-        assert local.wav_bytes == [b"normalized audio"]
+        assert nemotron.wav_bytes == [b"normalized audio"]
         assert not input_path.exists()
         assert not Path(normalized_paths[0]).exists()
         assert job["input_path"] is None
@@ -509,7 +509,7 @@ class TestCallerOwnedCleanup:
         input_path = make_input(tmp_path)
         job = make_job(input_path)
         main.JOBS["job-1"] = job
-        providers = {"local": FakeProvider(error=asyncio.CancelledError())}
+        providers = {"nemotron": FakeProvider(error=asyncio.CancelledError())}
 
         with pytest.raises(asyncio.CancelledError):
             asyncio.run(main.process_job("job-1", providers))
@@ -522,11 +522,10 @@ class TestCallerOwnedCleanup:
 
 
 class TestProviderMappingPath:
-    def test_production_mapping_has_exactly_the_three_adapters(self) -> None:
+    def test_production_mapping_has_exactly_the_two_adapters(self) -> None:
         providers = main.build_providers()
 
-        assert set(providers) == {"local", "nemotron", "mistral"}
-        assert isinstance(providers["local"], LocalTranscriptionProvider)
+        assert set(providers) == {"nemotron", "mistral"}
         assert isinstance(providers["nemotron"], NemotronTranscriptionProvider)
         assert isinstance(providers["mistral"], MistralTranscriptionProvider)
 
@@ -535,12 +534,12 @@ class TestProviderMappingPath:
     ) -> None:
         job = make_job(make_input(tmp_path), language="it")
         main.JOBS["job-1"] = job
-        local = FakeProvider(result=TranscriptionResult(text="ciao", language="it"))
+        nemotron = FakeProvider(result=TranscriptionResult(text="ciao", language="it"))
 
         async def scenario() -> None:
             queue: asyncio.Queue[str] = asyncio.Queue()
             worker = asyncio.create_task(
-                main.queue_worker(queue, {"local": local, "mistral": FakeProvider()})
+                main.queue_worker(queue, {"nemotron": nemotron, "mistral": FakeProvider()})
             )
             queue.put_nowait("missing-job")
             queue.put_nowait("job-1")
@@ -551,7 +550,7 @@ class TestProviderMappingPath:
 
         asyncio.run(scenario())
 
-        assert [request.language for request in local.requests] == ["it"]
+        assert [request.language for request in nemotron.requests] == ["it"]
         assert job["result_text"] == "ciao"
 
     def test_lifespan_builds_the_mapping_once_and_feeds_every_worker(
@@ -560,45 +559,35 @@ class TestProviderMappingPath:
         normalized_paths: list[str],
         tmp_path: Path,
     ) -> None:
-        local = FakeProvider(result=TranscriptionResult(text="lokal", language="de"))
-        mistral = FakeProvider(result=TranscriptionResult(text="extern", language="fr"))
         nemotron = FakeProvider(result=TranscriptionResult(text="selbst", language="it"))
-        local_job = make_job(make_input(tmp_path), provider="local")
+        mistral = FakeProvider(result=TranscriptionResult(text="extern", language="fr"))
+        nemotron_job = make_job(make_input(tmp_path), provider="nemotron")
         external_dir = tmp_path / "external"
         external_dir.mkdir()
         external_job = make_job(make_input(external_dir), provider="mistral")
-        nemotron_dir = tmp_path / "nemotron"
-        nemotron_dir.mkdir()
-        nemotron_job = make_job(make_input(nemotron_dir), provider="nemotron")
-        main.JOBS["local-job"] = local_job
-        main.JOBS["external-job"] = external_job
         main.JOBS["nemotron-job"] = nemotron_job
+        main.JOBS["external-job"] = external_job
         builds: list[int] = []
 
         def fake_build() -> dict[str, TranscriptionProvider]:
             builds.append(1)
-            return {"local": local, "nemotron": nemotron, "mistral": mistral}
+            return {"nemotron": nemotron, "mistral": mistral}
 
         monkeypatch.setattr(main, "build_providers", fake_build)
 
         async def scenario() -> None:
-            monkeypatch.setattr(main, "LOCAL_JOB_QUEUE", asyncio.Queue())
             monkeypatch.setattr(main, "NEMOTRON_JOB_QUEUE", asyncio.Queue())
             monkeypatch.setattr(main, "EXTERNAL_JOB_QUEUE", asyncio.Queue())
             async with main.lifespan(main.app):
-                main.LOCAL_JOB_QUEUE.put_nowait("local-job")
                 main.NEMOTRON_JOB_QUEUE.put_nowait("nemotron-job")
                 main.EXTERNAL_JOB_QUEUE.put_nowait("external-job")
-                await main.LOCAL_JOB_QUEUE.join()
                 await main.NEMOTRON_JOB_QUEUE.join()
                 await main.EXTERNAL_JOB_QUEUE.join()
-            assert main.LOCAL_WORKER_TASK.cancelled()
             assert main.NEMOTRON_WORKER_TASK.cancelled()
             assert main.EXTERNAL_WORKER_TASK.cancelled()
 
         asyncio.run(scenario())
 
         assert builds == [1]
-        assert local_job["result_text"] == "lokal"
-        assert external_job["result_text"] == "extern"
         assert nemotron_job["result_text"] == "selbst"
+        assert external_job["result_text"] == "extern"

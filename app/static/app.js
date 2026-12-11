@@ -28,13 +28,12 @@ const formatSrtInput = document.getElementById('format-srt');
 const formatVttInput = document.getElementById('format-vtt');
 
 let selectedFile = null;
-let activeProvider = 'local';
+let activeProvider = 'nemotron';
 let mistralEnabled = false;
 let nemotronEnabled = false;
 let mistralWordTimestamps = false;
 
 const descriptions = {
-  local: 'Local model can be used for confidential transcriptions.',
   nemotron:
     'Self-hosted Nemotron 3.5 Transcribe: speaker labels, word timestamps and context terms. '
     + 'Audio stays on your own server (up to 59 minutes per file).',
@@ -45,8 +44,7 @@ const descriptions = {
 
 function providerAvailable(provider) {
   if (provider === 'mistral') return mistralEnabled;
-  if (provider === 'nemotron') return nemotronEnabled;
-  return provider === 'local';
+  return provider === 'nemotron' && nemotronEnabled;
 }
 
 document.querySelectorAll('.source-tab').forEach(tab => {
@@ -65,13 +63,19 @@ async function checkServerHealth() {
     mistralEnabled = !!data.mistral_api_enabled;
     nemotronEnabled = !!data.nemotron_enabled;
     mistralWordTimestamps = !!data.mistral_word_timestamps;
-    const parts = [`vLLM ${data.vllm_reachable ? 'online' : 'offline'}`];
-    let allOnline = !!data.vllm_reachable;
+
+    const parts = [];
+    let allOnline = true;
     if (nemotronEnabled) {
       parts.push(`Nemotron ${data.nemotron_reachable ? 'online' : 'offline'}`);
       allOnline = allOnline && !!data.nemotron_reachable;
     }
-    setStatus(allOnline ? 'online' : 'offline', parts.join(' · '));
+    if (mistralEnabled) parts.push(`Mistral API ${data.mistral_model}`);
+    if (parts.length === 0) {
+      setStatus('offline', 'No provider configured');
+    } else {
+      setStatus(allOnline ? 'online' : 'offline', parts.join(' · '));
+    }
     refreshProviderUi();
   } catch {
     setStatus('offline', 'App unreachable');
@@ -84,7 +88,7 @@ function setStatus(state, text) {
 }
 
 function refreshProviderUi() {
-  if (!providerAvailable(activeProvider)) activeProvider = 'local';
+  if (!providerAvailable(activeProvider)) activeProvider = 'nemotron';
 
   document.querySelectorAll('.source-tab').forEach(tab => {
     const provider = tab.dataset.provider;
@@ -95,7 +99,7 @@ function refreshProviderUi() {
   });
   providerTabs.classList.toggle('hidden', !mistralEnabled && !nemotronEnabled);
 
-  providerOptions.classList.toggle('hidden', activeProvider === 'local');
+  providerOptions.classList.toggle('hidden', !providerAvailable(activeProvider));
   wordTimestampsRow.classList.toggle('hidden', activeProvider === 'mistral' && !mistralWordTimestamps);
   providerDescription.textContent = descriptions[activeProvider];
   syncExclusiveToggles();
@@ -224,17 +228,16 @@ async function createJob() {
     form.append('language', (languageSelect.value || 'auto').toLowerCase());
     form.append('provider', activeProvider);
 
-    if (activeProvider !== 'local') {
-      form.append('word_timestamps', wordTimestampsInput.checked ? 'true' : 'false');
-      form.append('diarize', diarizeInput.checked ? 'true' : 'false');
-      form.append('context_bias_enabled', contextBiasEnabledInput.checked ? 'true' : 'false');
-      if (contextBiasEnabledInput.checked) {
-        const normalizedContextBias = normalizeContextBias(contextBiasInput.value);
-        form.append('context_bias', normalizedContextBias);
-      }
-      form.append('want_srt', formatSrtInput.checked ? 'true' : 'false');
-      form.append('want_vtt', formatVttInput.checked ? 'true' : 'false');
+    form.append('word_timestamps', wordTimestampsInput.checked ? 'true' : 'false');
+    form.append('diarize', diarizeInput.checked ? 'true' : 'false');
+    form.append('context_bias_enabled', contextBiasEnabledInput.checked ? 'true' : 'false');
+    if (contextBiasEnabledInput.checked) {
+      const normalizedContextBias = normalizeContextBias(contextBiasInput.value);
+      form.append('context_bias', normalizedContextBias);
     }
+    form.append('want_srt', formatSrtInput.checked ? 'true' : 'false');
+    form.append('want_vtt', formatVttInput.checked ? 'true' : 'false');
+
 
     const res = await fetch('/api/jobs', {
       method: 'POST',

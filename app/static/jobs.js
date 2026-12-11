@@ -74,7 +74,13 @@ async function checkServerHealth() {
   try {
     const res = await fetch('/health');
     const data = await res.json();
-    setStatus(data.vllm_reachable ? 'online' : 'offline', data.vllm_reachable ? 'vLLM online' : 'vLLM offline');
+    if (data.nemotron_enabled) {
+      setStatus(data.nemotron_reachable ? 'online' : 'offline', `Nemotron ${data.nemotron_reachable ? 'online' : 'offline'}`);
+    } else if (data.mistral_api_enabled) {
+      setStatus('online', 'Mistral API');
+    } else {
+      setStatus('offline', 'No provider configured');
+    }
   } catch {
     setStatus('offline', 'App unreachable');
   }
@@ -110,17 +116,13 @@ function renderJob(job) {
   const chunkSuffix = chunkTotal > 1 ? ` · chunk ${Math.max(1, chunkCurrent)}/${chunkTotal}` : '';
   progressLabel.textContent = `${job.message || job.status} (${job.progress || 0}%)${chunkSuffix}`;
 
-  const provider = job.provider || 'local';
+  const provider = job.provider || 'nemotron';
   const granularities = Array.isArray(job.request_timestamp_granularities)
     ? job.request_timestamp_granularities
     : [];
-  if (provider !== 'local') {
-    progressGranularities.classList.remove('hidden');
-    progressGranularities.textContent = `timestamp_granularities: [${granularities.join(', ')}]`;
-  } else {
-    progressGranularities.classList.add('hidden');
-    progressGranularities.textContent = '';
-  }
+  progressGranularities.classList.remove('hidden');
+  progressGranularities.textContent = `timestamp_granularities: [${granularities.join(', ')}]`;
+
 
   if (job.queue_position) {
     const queueName = job.queue_name || job.provider || 'default';
@@ -139,25 +141,19 @@ function renderJob(job) {
     resultsLanguage.textContent = `language: ${job.language || 'auto'}`;
     resultsProvider.textContent = `provider: ${provider}`;
 
-    if (provider !== 'local') {
-      const tsMode = options.word_timestamps ? 'word timestamps on' : 'word timestamps off';
-      const diarizeMode = options.diarize ? 'diarization on' : 'diarization off';
-      const biasMode = options.context_bias_enabled
-        ? `context bias on (${options.context_bias_count || 0})`
-        : 'context bias off';
-      resultsOptions.textContent = `${tsMode}, ${diarizeMode}, ${biasMode}`;
+    const tsMode = options.word_timestamps ? 'word timestamps on' : 'word timestamps off';
+    const diarizeMode = options.diarize ? 'diarization on' : 'diarization off';
+    const biasMode = options.context_bias_enabled
+      ? `context bias on (${options.context_bias_count || 0})`
+      : 'context bias off';
+    resultsOptions.textContent = `${tsMode}, ${diarizeMode}, ${biasMode}`;
 
-      if (granularities.length > 0) {
-        resultsGranularities.classList.remove('hidden');
-        resultsGranularities.textContent = `timestamp_granularities: [${granularities.join(', ')}]`;
-      } else {
-        resultsGranularities.classList.add('hidden');
-        resultsGranularities.textContent = 'timestamp_granularities: []';
-      }
+    if (granularities.length > 0) {
+      resultsGranularities.classList.remove('hidden');
+      resultsGranularities.textContent = `timestamp_granularities: [${granularities.join(', ')}]`;
     } else {
-      resultsOptions.textContent = 'local defaults';
       resultsGranularities.classList.add('hidden');
-      resultsGranularities.textContent = '';
+      resultsGranularities.textContent = 'timestamp_granularities: []';
     }
 
     const words = Array.isArray(job.word_timestamps) ? job.word_timestamps : [];
@@ -183,7 +179,7 @@ function renderJob(job) {
     downloadSrt.classList.toggle('hidden', !canSrt);
     downloadVtt.classList.toggle('hidden', !canVtt);
 
-    if (provider !== 'local' && (options.want_srt || options.want_vtt)) {
+    if (options.want_srt || options.want_vtt) {
       resultsSubtitleSource.classList.remove('hidden');
       resultsSubtitleSource.textContent = `subtitle source: ${subtitleSource}`;
     } else {

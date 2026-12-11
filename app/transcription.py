@@ -6,7 +6,6 @@ import importlib
 import logging
 import os
 import re
-import subprocess
 import tempfile
 import time
 import wave
@@ -22,11 +21,6 @@ logger = logging.getLogger(__name__)
 MISTRAL_API_BASE_URL = os.environ.get("MISTRAL_API_BASE_URL", "https://api.mistral.ai/v1")
 MISTRAL_MODEL_ID = os.environ.get("MISTRAL_MODEL_ID", "voxtral-small-transcribe-3")
 
-VLLM_BASE_URL = os.environ.get("VLLM_BASE_URL", "http://vllm:8000/v1")
-LOCAL_MODEL_ID = "mistralai/Voxtral-Mini-3B-2507"
-LOCAL_CHUNK_SECONDS = int(os.environ.get("LOCAL_CHUNK_SECONDS", str(8 * 60)))
-LOCAL_CHUNK_OVERLAP_SECONDS = 5
-LOCAL_TRANSCRIBE_TIMEOUT_SECONDS = float(os.environ.get("LOCAL_TRANSCRIBE_TIMEOUT_SECONDS", "600"))
 
 def mistral_model_supports_word_timestamps(model_id: str) -> bool:
     """Voxtral Transcribe 3 models reject word granularity with HTTP 400.
@@ -67,14 +61,6 @@ class TranscriptionResult:
     language: str
     word_timestamps: list[dict[str, Any]] = field(default_factory=list)
     subtitle_segments: list[dict[str, Any]] = field(default_factory=list)
-
-
-@dataclass(frozen=True)
-class LocalChunkResult:
-    """The transcription of one local audio chunk."""
-
-    text: str
-    language: str | None = None
 
 
 @dataclass(frozen=True)
@@ -123,101 +109,6 @@ def wav_duration_seconds(path: str) -> float:
     return frames / rate
 
 
-def build_chunk_ranges(duration_s: float, chunk_s: int, overlap_s: int) -> list[tuple[float, float]]:
-    if duration_s <= 0:
-        return [(0.0, 0.0)]
-    ranges: list[tuple[float, float]] = []
-    start = 0.0
-    while start < duration_s:
-        end = min(duration_s, start + chunk_s)
-        ranges.append((start, end))
-        if end >= duration_s:
-            break
-        start = max(0.0, end - overlap_s)
-    return ranges
-
-
-def extract_wav_chunk(input_wav: str, output_wav: str, start_s: float, end_s: float) -> None:
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        input_wav,
-        "-ss",
-        f"{start_s:.3f}",
-        "-to",
-        f"{end_s:.3f}",
-        "-acodec",
-        "pcm_s16le",
-        "-ar",
-        "16000",
-        "-ac",
-        "1",
-        output_wav,
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        logger.error("ffmpeg chunk stderr: %s", result.stderr)
-        raise RuntimeError(f"ffmpeg chunk split failed: {result.stderr[-500:]}")
-
-
-def merge_chunk_texts(parts: list[str]) -> str:
-    if not parts:
-        return ""
-    merged = parts[0].strip()
-    for nxt in parts[1:]:
-        nxt = nxt.strip()
-        if not nxt:
-            continue
-        if not merged:
-            merged = nxt
-            continue
-        merged_words = merged.split()
-        next_words = nxt.split()
-        max_overlap = min(40, len(merged_words), len(next_words))
-        overlap = 0
-        for n in range(max_overlap, 2, -1):
-            tail = [re.sub(r"[^\w]", "", w).lower() for w in merged_words[-n:]]
-            head = [re.sub(r"[^\w]", "", w).lower() for w in next_words[:n]]
-            if tail == head:
-                overlap = n
-                break
-        if overlap > 0:
-            merged = f"{merged} {' '.join(next_words[overlap:])}".strip()
-        else:
-            merged = f"{merged} {nxt}".strip()
-    return merged
-
-
-async def transcribe_local_wav(wav_path: str, language: str) -> LocalChunkResult:
-    data = {
-        "model": LOCAL_MODEL_ID,
-        "temperature": "0.0",
-    }
-    if language != "auto":
-        data["language"] = language
-
-    async with httpx.AsyncClient(timeout=LOCAL_TRANSCRIBE_TIMEOUT_SECONDS) as client:
-        with open(wav_path, "rb") as f:
-            files = {"file": ("audio.wav", f, "audio/wav")}
-            resp = await client.post(f"{VLLM_BASE_URL}/audio/transcriptions", data=data, files=files)
-
-    if resp.status_code != 200:
-        detail = resp.text
-        try:
-            payload = resp.json()
-            detail = payload.get("error", {}).get("message") or payload.get("detail") or detail
-        except Exception:
-            pass
-        raise RuntimeError(f"vLLM transcription failed: {detail}")
-
-    payload = resp.json()
-    return LocalChunkResult(
-        text=(payload.get("text") or "").strip(),
-        language=payload.get("language") or language,
-    )
-
-
 def cleanup_file(path: str | None) -> None:
     if not path:
         return
@@ -225,88 +116,6 @@ def cleanup_file(path: str | None) -> None:
         os.unlink(path)
     except OSError:
         pass
-
-
-LocalExtraction = Callable[[str, str, float, float], None]
-LocalChunkTranscription = Callable[[str, str], Awaitable[LocalChunkResult]]
-
-
-class LocalTranscriptionProvider(TranscriptionProvider):
-    """Local vLLM provider.
-
-    Long audio is split into overlapping chunks that are transcribed in order
-    and merged. ``extract`` (blocking, run in the default executor) writes one
-    chunk of the normalized WAV to a provider-owned temporary file;
-    ``transcribe_chunk`` (async) transcribes one WAV file. Both default to the
-    production implementations. ``duration`` reads the WAV length in seconds.
-    """
-
-    def __init__(
-        self,
-        extract: LocalExtraction | None = None,
-        transcribe_chunk: LocalChunkTranscription | None = None,
-        *,
-        duration: Callable[[str], float] | None = None,
-        chunk_seconds: int = LOCAL_CHUNK_SECONDS,
-        overlap_seconds: int = LOCAL_CHUNK_OVERLAP_SECONDS,
-    ) -> None:
-        self._extract = extract or extract_wav_chunk
-        self._transcribe_chunk = transcribe_chunk or transcribe_local_wav
-        self._duration = duration or wav_duration_seconds
-        self._chunk_seconds = chunk_seconds
-        self._overlap_seconds = overlap_seconds
-
-    async def transcribe(
-        self,
-        request: TranscriptionRequest,
-        on_progress: ChunkProgressCallback | None = None,
-    ) -> TranscriptionResult:
-        def emit(event: ChunkProgressEvent) -> None:
-            if on_progress is not None:
-                on_progress(event)
-
-        chunk_ranges = build_chunk_ranges(
-            self._duration(request.normalized_wav_path),
-            self._chunk_seconds,
-            self._overlap_seconds,
-        )
-        total_chunks = len(chunk_ranges)
-        emit(ChunkingStarted(total_chunks=total_chunks))
-
-        chunk_texts: list[str] = []
-        detected_language: str | None = None
-        for idx, (start_s, end_s) in enumerate(chunk_ranges, start=1):
-            emit(ChunkStarted(index=idx, total_chunks=total_chunks))
-            if total_chunks == 1:
-                chunk_result = await self._transcribe_chunk(
-                    request.normalized_wav_path, request.language
-                )
-            else:
-                chunk_fd, chunk_path = tempfile.mkstemp(suffix=".wav")
-                os.close(chunk_fd)
-                try:
-                    await asyncio.get_running_loop().run_in_executor(
-                        None,
-                        self._extract,
-                        request.normalized_wav_path,
-                        chunk_path,
-                        start_s,
-                        end_s,
-                    )
-                    chunk_result = await self._transcribe_chunk(chunk_path, request.language)
-                finally:
-                    cleanup_file(chunk_path)
-            text = (chunk_result.text or "").strip()
-            if text:
-                chunk_texts.append(text)
-            if not detected_language and chunk_result.language:
-                detected_language = chunk_result.language
-            emit(ChunkCompleted(index=idx, total_chunks=total_chunks))
-
-        return TranscriptionResult(
-            text=merge_chunk_texts(chunk_texts),
-            language=detected_language or request.language,
-        )
 
 
 NEMOTRON_LANGUAGE_NAMES = {

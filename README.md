@@ -1,8 +1,7 @@
 # Voxtral UI
 
-A self-hosted web interface for queued transcription jobs with three providers:
-- Local vLLM model: [Voxtral Mini 3B 2507](https://huggingface.co/mistralai/Voxtral-Mini-3B-2507)
-- Self-hosted [Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B) served by [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) (optional, see below)
+A self-hosted web interface for queued transcription jobs with two providers:
+- Self-hosted [Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B) served by [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) (see below)
 - External Mistral API model: `voxtral-small-transcribe-3` (Voxtral Small Transcribe 3)
 
 ## Features
@@ -12,14 +11,16 @@ A self-hosted web interface for queued transcription jobs with three providers:
 - Automatic normalization to 16 kHz mono WAV via FFmpeg
 - Language selector with `auto` detection (default)
 - Conditional provider tabs (the Nemotron tab appears when `NEMOTRON_BASE_URL` is set, the Mistral tab when `MISTRAL_API_KEY` is set)
-- Nemotron and Mistral options: output formats, diarization (speaker labels) and context bias
+- Output formats TXT, SRT and VTT, diarization (speaker labels) and context bias
 - Word-level timestamps (Nemotron; Mistral only if the configured model supports them, see Notes)
-- Copy result and download as `.txt` (plus `.srt`/`.vtt` for Nemotron and Mistral jobs)
-- CPU and NVIDIA GPU Docker setup
+- Copy result and download as `.txt`, `.srt` and `.vtt`
+- Docker Compose deployment
 
 ## Quick Start
 
-### CPU (default)
+At least one provider must be configured: `NEMOTRON_BASE_URL` for the self-hosted
+Nemotron server, or `MISTRAL_API_KEY` for the Mistral API. Set them in `.env`
+next to `docker-compose.yml`, then run:
 
 ```bash
 docker compose up --build
@@ -27,34 +28,18 @@ docker compose up --build
 
 Open http://localhost:8080
 
-### NVIDIA GPU
-
-Requirements:
-
-- NVIDIA driver >= 525
-- NVIDIA Container Toolkit installed
-
-```bash
-docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build
-```
-
 ## Environment Variables
 
-| Variable                           | Default | Description |
-|------------------------------------|---------|-------------|
-| `APP_PORT` | `8080` | Host port for the web UI |
-| `VLLM_DEVICE`                      | `cpu`   | Build target for vLLM image (`cpu` or `gpu`) |
-| `HF_TOKEN`                         | _(none)_ | Optional HuggingFace token |
-| `MISTRAL_API_KEY`                  | _(none)_ | Enables external Mistral API transcription tab |
-| `MISTRAL_MODEL_ID`                 | `voxtral-small-transcribe-3` | Mistral transcription model (`voxtral-mini-transcribe-3` is cheaper) |
-| `NEMOTRON_BASE_URL`                | _(none)_ | Base URL of the Nemotron server, including `/v1` (e.g. `http://ai01.sp.internal:8080/v1`). Enables the Nemotron tab |
-| `NEMOTRON_API_KEY`                 | _(none)_ | Bearer key of the Nemotron server, if it requires one |
-| `NEMOTRON_TIMEOUT_SECONDS`         | `1800`  | Timeout for one Nemotron transcription request |
-| `VLLM_MAX_AUDIO_CLIP_FILESIZE_MB`  | `200`   | Max accepted audio filesize in MB for local vLLM transcription |
-| `MAX_QUEUED_JOBS`                  | `10`    | Maximum number of queued jobs before new submissions are rejected (HTTP 429) |
-| `JOB_TTL_SECONDS`                  | `3600`  | Time in seconds before completed/failed jobs are cleaned up |
-| `LOCAL_TRANSCRIBE_TIMEOUT_SECONDS` | `600`   | Timeout for a single local vLLM transcription request (increase for long audio or slow hardware) |
-| `LOCAL_CHUNK_SECONDS`              | `480`   | Duration in seconds of each audio chunk for local transcription (default 8 minutes) |
+| Variable                  | Default                      | Description |
+|---------------------------|------------------------------|-------------|
+| `APP_PORT`                | `8080`                       | Host port for the web UI |
+| `MISTRAL_API_KEY`         | _(none)_                     | Enables external Mistral API transcription tab |
+| `MISTRAL_MODEL_ID`        | `voxtral-small-transcribe-3` | Mistral transcription model (`voxtral-mini-transcribe-3` is cheaper) |
+| `NEMOTRON_BASE_URL`       | _(none)_                     | Base URL of the Nemotron server, including `/v1` (e.g. `http://ai01.sp.internal:8080/v1`). Enables the Nemotron tab |
+| `NEMOTRON_API_KEY`        | _(none)_                     | Bearer key of the Nemotron server, if it requires one |
+| `NEMOTRON_TIMEOUT_SECONDS`| `1800`                       | Timeout for one Nemotron transcription request |
+| `MAX_QUEUED_JOBS`         | `10`                         | Maximum number of queued jobs before new submissions are rejected (HTTP 429) |
+| `JOB_TTL_SECONDS`         | `3600`                       | Time in seconds before completed/failed jobs are cleaned up |
 
 Set variables in `.env` next to `docker-compose.yml`.
 
@@ -64,18 +49,13 @@ Set variables in `.env` next to `docker-compose.yml`.
 |--------|------|-------------|
 | `GET`  | `/` | Web UI |
 | `GET`  | `/jobs/{job_id}` | Job status and result page |
-| `GET`  | `/health` | App and vLLM reachability status |
-| `POST` | `/api/jobs` | Create a transcription job (`provider=local\|nemotron\|mistral`) |
+| `GET`  | `/health` | App status, configured providers and Nemotron reachability |
+| `POST` | `/api/jobs` | Create a transcription job (`provider=nemotron\|mistral`; omitted: Nemotron if configured, else Mistral) |
 | `GET`  | `/api/jobs/{job_id}` | Get job status, progress, and result |
 
 ### Example curl
 
 ```bash
-curl -X POST http://localhost:8080/api/jobs \
-  -F "file=@recording.mp3" \
-  -F "language=auto" \
-  -F "provider=local"
-
 # Self-hosted Nemotron: speaker labels, word timestamps, subtitles and context terms
 curl -X POST http://localhost:8080/api/jobs \
   -F "file=@meeting.mp3" \
@@ -101,7 +81,7 @@ curl -X POST http://localhost:8080/api/jobs \
 
 ## Self-hosted Nemotron 3.5 Transcribe
 
-The Nemotron tab talks to an OpenAI-style server such as [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) (`nemo-speech serve --asr-model <decoder.gguf>`, Vulkan, CUDA, Metal or CPU builds). Point the app at it:
+The Nemotron tab talks to an OpenAI-style server such as [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) (`nemo-speech serve --asr-model <decoder.gguf>`, with Vulkan, CUDA, Metal or CPU builds). Point the app at it:
 
 ```bash
 NEMOTRON_BASE_URL=http://ai01.sp.internal:8080/v1
@@ -112,12 +92,10 @@ The server must be reachable from the app container (for example over NetBird). 
 
 ## Notes
 
-- Local model can be used for confidential transcriptions.
-- External model can be used for public information.
-- Mistral: word-level timestamps and diarization cannot be combined (Nemotron can). The API reference lists `word` as a timestamp granularity, but Mistral's Voxtral Transcribe 3 guide says those models reject it ("Word-level segments are not enabled for this model"). The request is sent as-is; if the model refuses, the job fails with Mistral's message. In that case use the Nemotron provider, or request SRT/VTT for segment timestamps.
+- The self-hosted Nemotron provider keeps recordings on your own server; use it for confidential transcriptions.
+- The external Mistral model can be used for public information.
+- Mistral: word-level timestamps and diarization cannot be combined (Nemotron can). The API reference lists `word` as a timestamp granularity, but the Voxtral Transcribe 3 models reject it. I verified this against the live API: `voxtral-small-transcribe-3` and `voxtral-mini-transcribe-3` answer HTTP 400 "Word-level segments are not enabled for this model", while `voxtral-mini-2602` and `voxtral-mini-latest` still return one segment per word. If the configured model cannot do word timestamps, the app rejects such a request at submission time (HTTP 400) and the UI hides the option.
 - Context bias accepts comma-separated names and terms (max 100, up to 100 characters each). Allowed characters are letters (including accented), numbers, spaces and `' . & + / -`. Spaces are kept.
-- If local transcription fails with `Maximum file size exceeded`, increase `VLLM_MAX_AUDIO_CLIP_FILESIZE_MB` and restart containers.
-- If local jobs fail on long files, increase `LOCAL_TRANSCRIBE_TIMEOUT_SECONDS` (e.g. `1800` for 30+ minute files) and restart containers.
 - Completed and failed jobs are automatically cleaned up after `JOB_TTL_SECONDS` (default 1 hour).
 - The job queue is capped at `MAX_QUEUED_JOBS` (default 10). Requests beyond that limit receive HTTP 429.
 - Only audio and video files are accepted: MP3, WAV, OGG, FLAC, M4A, AAC, OPUS, MP4, MKV, MOV, AVI, WEBM.
@@ -153,9 +131,9 @@ Generate the password file with:
 htpasswd -c /etc/nginx/.htpasswd youruser
 ```
 
-## About Voxtral
+## About
 
-This project uses the [Voxtral Mini 3B 2507](https://huggingface.co/mistralai/Voxtral-Mini-3B-2507) model, the [Mistral API](https://docs.mistral.ai/) and, optionally, NVIDIA's [Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B) (OpenMDW license) for speech-to-text transcription. Voxtral UI is an **independent, community-built interface** and is not developed, maintained, endorsed, or affiliated with [Mistral AI](https://mistral.ai/) in any way. All trademarks belong to their respective owners.
+This project uses the [Mistral API](https://docs.mistral.ai/) (Voxtral Transcribe 3) and, optionally, NVIDIA's [Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B) (OpenMDW license) for speech-to-text transcription. Voxtral UI is an **independent, community-built interface** and is not developed, maintained, endorsed, or affiliated with [Mistral AI](https://mistral.ai/) in any way. All trademarks belong to their respective owners.
 
 ## License
 

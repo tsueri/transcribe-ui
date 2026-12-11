@@ -10,7 +10,7 @@
   <div class="container">
     <header>
       <h1>Voxtral Transcription</h1>
-      <p class="subtitle">Queued file transcription with local, self-hosted and external models</p>
+      <p class="subtitle">Queued file transcription with self-hosted and external models</p>
       <div id="server-status" class="status-badge checking">Checking server...</div>
     </header>
 
@@ -19,8 +19,7 @@
         <h2>Upload Audio Or Video</h2>
 
         <div id="provider-tabs" class="source-tabs hidden" role="tablist" aria-label="Transcription provider">
-          <button class="source-tab active" role="tab" aria-selected="true" data-provider="local">Local Model</button>
-          <button class="source-tab hidden" role="tab" aria-selected="false" data-provider="nemotron">Nemotron</button>
+          <button class="source-tab" role="tab" aria-selected="true" data-provider="nemotron">Nemotron</button>
           <button class="source-tab hidden" role="tab" aria-selected="false" data-provider="mistral">Mistral API</button>
         </div>
 
@@ -135,6 +134,6 @@
     </footer>
   </div>
 
-  <script src="/static/app.js?v=18"></script>
+  <script src="/static/app.js?v=19"></script>
 </body>
 </html>

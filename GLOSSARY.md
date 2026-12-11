@@ -1,6 +1,6 @@
 # Voxtral UI
 
-Voxtral UI accepts audio and video files for queued transcription using a local vLLM model, a self-hosted Nemotron server, or the external Mistral model. This glossary defines the domain language shared by the application and its design discussions.
+Voxtral UI accepts audio and video files for queued transcription using a self-hosted Nemotron server or the external Mistral model. This glossary defines the domain language shared by the application and its design discussions.
 
 ## Language
 
@@ -9,7 +9,7 @@ The text and optional timing or speaker information produced from an audio or vi
 _Avoid_: recognition, conversion
 
 **Transcription Provider**:
-A source of transcription: the local vLLM model, the self-hosted Nemotron server, or the external Mistral model.
+A source of transcription: the self-hosted Nemotron server or the external Mistral model.
 _Avoid_: transcription service, backend
 
 **Transcription Job**:

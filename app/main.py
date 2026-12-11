@@ -21,12 +21,10 @@ from transcription import (
     MISTRAL_MODEL_ID,
     NEMOTRON_API_KEY,
     NEMOTRON_BASE_URL,
-    VLLM_BASE_URL,
     ChunkCompleted,
     ChunkingStarted,
     ChunkProgressEvent,
     ChunkStarted,
-    LocalTranscriptionProvider,
     MistralTranscriptionProvider,
     NemotronTranscriptionProvider,
     mistral_model_supports_word_timestamps,
@@ -41,7 +39,7 @@ logger = logging.getLogger(__name__)
 MISTRAL_API_KEY = (os.environ.get("MISTRAL_API_KEY") or "").strip()
 
 ALLOWED_LANGUAGES = {"auto", "en", "es", "fr", "de", "it", "pt", "nl", "hi"}
-ALLOWED_PROVIDERS = {"local", "nemotron", "mistral"}
+ALLOWED_PROVIDERS = {"nemotron", "mistral"}
 
 MAX_QUEUED_JOBS = int(os.environ.get("MAX_QUEUED_JOBS", "10"))
 JOB_TTL_SECONDS = int(os.environ.get("JOB_TTL_SECONDS", "3600"))
@@ -51,11 +49,9 @@ ALLOWED_EXTENSIONS = {
     ".mp4", ".mkv", ".mov", ".avi", ".webm",
 }
 
-LOCAL_JOB_QUEUE: asyncio.Queue[str] = asyncio.Queue()
 NEMOTRON_JOB_QUEUE: asyncio.Queue[str] = asyncio.Queue()
 EXTERNAL_JOB_QUEUE: asyncio.Queue[str] = asyncio.Queue()
 JOBS: dict[str, dict[str, Any]] = {}
-LOCAL_WORKER_TASK: asyncio.Task | None = None
 NEMOTRON_WORKER_TASK: asyncio.Task | None = None
 EXTERNAL_WORKER_TASK: asyncio.Task | None = None
 JOB_SEQ = 0
@@ -207,7 +203,6 @@ def apply_chunk_event(job: dict[str, Any], event: ChunkProgressEvent) -> None:
 def build_providers() -> dict[str, TranscriptionProvider]:
     """Construct the production provider-to-adapter mapping."""
     return {
-        "local": LocalTranscriptionProvider(),
         "mistral": MistralTranscriptionProvider(
             api_key=lambda: MISTRAL_API_KEY,
             base_url=MISTRAL_API_BASE_URL,
@@ -268,9 +263,7 @@ async def process_job(job_id: str, providers: dict[str, TranscriptionProvider]) 
 def queue_for_provider(provider: str) -> asyncio.Queue[str]:
     if provider == "mistral":
         return EXTERNAL_JOB_QUEUE
-    if provider == "nemotron":
-        return NEMOTRON_JOB_QUEUE
-    return LOCAL_JOB_QUEUE
+    return NEMOTRON_JOB_QUEUE
 
 
 async def queue_worker(
@@ -306,13 +299,12 @@ async def job_ttl_cleanup() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    global LOCAL_WORKER_TASK, NEMOTRON_WORKER_TASK, EXTERNAL_WORKER_TASK
+    global NEMOTRON_WORKER_TASK, EXTERNAL_WORKER_TASK
     providers = build_providers()
-    LOCAL_WORKER_TASK = asyncio.create_task(queue_worker(LOCAL_JOB_QUEUE, providers))
     NEMOTRON_WORKER_TASK = asyncio.create_task(queue_worker(NEMOTRON_JOB_QUEUE, providers))
     EXTERNAL_WORKER_TASK = asyncio.create_task(queue_worker(EXTERNAL_JOB_QUEUE, providers))
     cleanup_task = asyncio.create_task(job_ttl_cleanup())
-    worker_tasks = (LOCAL_WORKER_TASK, NEMOTRON_WORKER_TASK, EXTERNAL_WORKER_TASK)
+    worker_tasks = (NEMOTRON_WORKER_TASK, EXTERNAL_WORKER_TASK)
     try:
         yield
     finally:
@@ -342,14 +334,6 @@ async def job_page(job_id: str) -> FileResponse:
 
 @app.get("/health")
 async def health() -> dict[str, Any]:
-    vllm_ok = False
-    vllm_error = None
-    try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.get(f"{VLLM_BASE_URL}/models")
-            vllm_ok = resp.status_code == 200
-    except Exception as e:
-        vllm_error = str(e)
     nemotron_ok = False
     nemotron_error = None
     if nemotron_enabled():
@@ -364,15 +348,14 @@ async def health() -> dict[str, Any]:
             nemotron_error = str(e)
     return {
         "status": "ok",
-        "vllm_reachable": vllm_ok,
-        "vllm_url": VLLM_BASE_URL,
+        "providers_configured": sorted(ALLOWED_PROVIDERS & {p for p, ok in {
+            "nemotron": nemotron_enabled(), "mistral": mistral_api_enabled()}.items() if ok}),
         "mistral_api_enabled": mistral_api_enabled(),
         "mistral_model": MISTRAL_MODEL_ID,
         "mistral_word_timestamps": mistral_model_supports_word_timestamps(MISTRAL_MODEL_ID),
         "nemotron_enabled": nemotron_enabled(),
         "nemotron_reachable": nemotron_ok,
         **({"nemotron_error": nemotron_error} if nemotron_error else {}),
-        **({"vllm_error": vllm_error} if vllm_error else {}),
     }
 
 
@@ -380,7 +363,7 @@ async def health() -> dict[str, Any]:
 async def create_job(
     file: UploadFile = File(...),
     language: str = Form("auto"),
-    provider: str = Form("local"),
+    provider: str = Form(""),
     word_timestamps: str | None = Form(None),
     diarize: str | None = Form(None),
     context_bias_enabled: str | None = Form(None),
@@ -389,7 +372,18 @@ async def create_job(
     want_vtt: str | None = Form(None),
 ) -> JSONResponse:
     language = (language or "auto").strip().lower()
-    provider = (provider or "local").strip().lower()
+    # No provider in the form: prefer the self-hosted server, then Mistral.
+    provider = (provider or "").strip().lower()
+    if not provider:
+        if nemotron_enabled():
+            provider = "nemotron"
+        elif mistral_api_enabled():
+            provider = "mistral"
+        else:
+            raise HTTPException(
+                status_code=503,
+                detail="No transcription provider is configured. Set NEMOTRON_BASE_URL or MISTRAL_API_KEY.",
+            )
     if language not in ALLOWED_LANGUAGES:
         raise HTTPException(status_code=400, detail="Invalid language.")
     if provider not in ALLOWED_PROVIDERS:
@@ -416,10 +410,8 @@ async def create_job(
             detail="Too many queued jobs. Please try again later.",
         )
 
-    # The local vLLM provider takes no options; the other providers share them.
-    configurable = provider in {"mistral", "nemotron"}
-    word_timestamps_enabled = configurable and parse_form_bool(word_timestamps, default=False)
-    diarize_enabled = configurable and parse_form_bool(diarize, default=False)
+    word_timestamps_enabled = parse_form_bool(word_timestamps, default=False)
+    diarize_enabled = parse_form_bool(diarize, default=False)
     if (
         provider == "mistral"
         and word_timestamps_enabled
@@ -434,7 +426,7 @@ async def create_job(
     if provider == "mistral" and word_timestamps_enabled and diarize_enabled:
         # Mistral diarization needs segment timestamps; Nemotron supports both together.
         raise HTTPException(status_code=400, detail="word_timestamps and diarize cannot both be enabled.")
-    context_bias_is_enabled = configurable and parse_form_bool(context_bias_enabled, default=False)
+    context_bias_is_enabled = parse_form_bool(context_bias_enabled, default=False)
     normalized_context_bias: str | None = None
     context_bias_count = 0
     if context_bias_is_enabled:
@@ -442,8 +434,8 @@ async def create_job(
             normalized_context_bias, context_bias_count = normalize_context_bias(context_bias)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-    want_srt_enabled = configurable and parse_form_bool(want_srt, default=False)
-    want_vtt_enabled = configurable and parse_form_bool(want_vtt, default=False)
+    want_srt_enabled = parse_form_bool(want_srt, default=False)
+    want_vtt_enabled = parse_form_bool(want_vtt, default=False)
 
     timestamp_granularities_requested: list[str] = []
     if want_srt_enabled or want_vtt_enabled:
