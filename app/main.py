@@ -6,7 +6,6 @@ import subprocess
 import tempfile
 import time
 import uuid
-import wave
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -19,6 +18,12 @@ from fastapi.staticfiles import StaticFiles
 
 from transcription import (
     MISTRAL_API_BASE_URL,
+    VLLM_BASE_URL,
+    ChunkCompleted,
+    ChunkingStarted,
+    ChunkProgressEvent,
+    ChunkStarted,
+    LocalTranscriptionProvider,
     MistralTranscriptionProvider,
     TranscriptionRequest,
 )
@@ -26,15 +31,10 @@ from transcription import (
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-VLLM_BASE_URL = os.environ.get("VLLM_BASE_URL", "http://vllm:8000/v1")
 MISTRAL_API_KEY = (os.environ.get("MISTRAL_API_KEY") or "").strip()
 
-LOCAL_MODEL_ID = "mistralai/Voxtral-Mini-3B-2507"
 ALLOWED_LANGUAGES = {"auto", "en", "es", "fr", "de", "it", "pt", "nl", "hi"}
 ALLOWED_PROVIDERS = {"local", "mistral"}
-LOCAL_CHUNK_SECONDS = int(os.environ.get("LOCAL_CHUNK_SECONDS", str(8 * 60)))
-LOCAL_CHUNK_OVERLAP_SECONDS = 5
-LOCAL_TRANSCRIBE_TIMEOUT_SECONDS = float(os.environ.get("LOCAL_TRANSCRIBE_TIMEOUT_SECONDS", "600"))
 
 MAX_QUEUED_JOBS = int(os.environ.get("MAX_QUEUED_JOBS", "10"))
 JOB_TTL_SECONDS = int(os.environ.get("JOB_TTL_SECONDS", "3600"))
@@ -77,81 +77,6 @@ def normalize_audio(input_path: str, output_path: str) -> None:
         raise RuntimeError(f"ffmpeg failed: {result.stderr[-500:]}")
 
 
-def wav_duration_seconds(path: str) -> float:
-    with wave.open(path, "rb") as wav:
-        frames = wav.getnframes()
-        rate = wav.getframerate()
-    if rate <= 0:
-        return 0.0
-    return frames / rate
-
-
-def build_chunk_ranges(duration_s: float, chunk_s: int, overlap_s: int) -> list[tuple[float, float]]:
-    if duration_s <= 0:
-        return [(0.0, 0.0)]
-    ranges: list[tuple[float, float]] = []
-    start = 0.0
-    while start < duration_s:
-        end = min(duration_s, start + chunk_s)
-        ranges.append((start, end))
-        if end >= duration_s:
-            break
-        start = max(0.0, end - overlap_s)
-    return ranges
-
-
-def extract_wav_chunk(input_wav: str, output_wav: str, start_s: float, end_s: float) -> None:
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        input_wav,
-        "-ss",
-        f"{start_s:.3f}",
-        "-to",
-        f"{end_s:.3f}",
-        "-acodec",
-        "pcm_s16le",
-        "-ar",
-        "16000",
-        "-ac",
-        "1",
-        output_wav,
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        logger.error("ffmpeg chunk stderr: %s", result.stderr)
-        raise RuntimeError(f"ffmpeg chunk split failed: {result.stderr[-500:]}")
-
-
-def merge_chunk_texts(parts: list[str]) -> str:
-    if not parts:
-        return ""
-    merged = parts[0].strip()
-    for nxt in parts[1:]:
-        nxt = nxt.strip()
-        if not nxt:
-            continue
-        if not merged:
-            merged = nxt
-            continue
-        merged_words = merged.split()
-        next_words = nxt.split()
-        max_overlap = min(40, len(merged_words), len(next_words))
-        overlap = 0
-        for n in range(max_overlap, 2, -1):
-            tail = [re.sub(r"[^\w]", "", w).lower() for w in merged_words[-n:]]
-            head = [re.sub(r"[^\w]", "", w).lower() for w in next_words[:n]]
-            if tail == head:
-                overlap = n
-                break
-        if overlap > 0:
-            merged = f"{merged} {' '.join(next_words[overlap:])}".strip()
-        else:
-            merged = f"{merged} {nxt}".strip()
-    return merged
-
-
 def cleanup_file(path: str | None) -> None:
     if not path:
         return
@@ -187,36 +112,6 @@ def normalize_context_bias(raw: str | None) -> tuple[str, int]:
         raise ValueError("context_bias supports at most 100 tokens.")
 
     return ",".join(normalized_tokens), len(normalized_tokens)
-
-
-async def transcribe_local_wav(wav_path: str, language: str) -> dict[str, Any]:
-    data = {
-        "model": LOCAL_MODEL_ID,
-        "temperature": "0.0",
-    }
-    if language != "auto":
-        data["language"] = language
-
-    async with httpx.AsyncClient(timeout=LOCAL_TRANSCRIBE_TIMEOUT_SECONDS) as client:
-        with open(wav_path, "rb") as f:
-            files = {"file": ("audio.wav", f, "audio/wav")}
-            resp = await client.post(f"{VLLM_BASE_URL}/audio/transcriptions", data=data, files=files)
-
-    if resp.status_code != 200:
-        detail = resp.text
-        try:
-            payload = resp.json()
-            detail = payload.get("error", {}).get("message") or payload.get("detail") or detail
-        except Exception:
-            pass
-        raise RuntimeError(f"vLLM transcription failed: {detail}")
-
-    payload = resp.json()
-    return {
-        "text": (payload.get("text") or "").strip(),
-        "language": payload.get("language") or language,
-        "word_timestamps": [],
-    }
 
 
 def queue_position(job_id: str) -> int | None:
@@ -274,11 +169,29 @@ def serialize_job(job_id: str) -> dict[str, Any]:
     }
 
 
+def apply_chunk_event(job: dict[str, Any], event: ChunkProgressEvent) -> None:
+    """Translate a provider chunk progress event into job fields."""
+    if isinstance(event, ChunkingStarted):
+        job["chunks_total"] = event.total_chunks
+        job["chunks_completed"] = 0
+        job["current_chunk_index"] = 0
+    elif isinstance(event, ChunkStarted):
+        job["current_chunk_index"] = event.index
+        job["message"] = f"Transcribing chunk {event.index}/{event.total_chunks}"
+        job["progress"] = 65 + int(30 * (event.index - 1) / max(event.total_chunks, 1))
+    elif isinstance(event, ChunkCompleted):
+        job["chunks_completed"] = event.index
+        job["progress"] = 65 + int(30 * event.index / max(event.total_chunks, 1))
+
+
 async def process_job(
     job_id: str,
     mistral_provider: MistralTranscriptionProvider | None = None,
+    local_provider: LocalTranscriptionProvider | None = None,
 ) -> None:
     job = JOBS[job_id]
+    if local_provider is None:
+        local_provider = LocalTranscriptionProvider()
     if mistral_provider is None:
         mistral_provider = MistralTranscriptionProvider(
             api_key=MISTRAL_API_KEY,
@@ -315,56 +228,15 @@ async def process_job(
                 "subtitle_segments": mistral_result.subtitle_segments,
             }
         else:
-            duration = wav_duration_seconds(wav_path)
-            chunk_ranges = build_chunk_ranges(
-                duration,
-                LOCAL_CHUNK_SECONDS,
-                LOCAL_CHUNK_OVERLAP_SECONDS,
+            local_result = await local_provider.transcribe(
+                TranscriptionRequest(normalized_wav_path=wav_path, language=language),
+                lambda event: apply_chunk_event(job, event),
             )
-            total_chunks = len(chunk_ranges)
-            job["chunks_total"] = total_chunks
-            job["chunks_completed"] = 0
-            job["current_chunk_index"] = 0
-
-            chunk_texts: list[str] = []
-            detected_language: str | None = None
-            for idx, (start_s, end_s) in enumerate(chunk_ranges, start=1):
-                job["current_chunk_index"] = idx
-                job["message"] = f"Transcribing chunk {idx}/{total_chunks}"
-                job["progress"] = 65 + int(30 * (idx - 1) / max(total_chunks, 1))
-
-                if total_chunks == 1:
-                    chunk_result = await transcribe_local_wav(wav_path, language)
-                else:
-                    chunk_fd, chunk_path = tempfile.mkstemp(suffix=".wav")
-                    os.close(chunk_fd)
-                    try:
-                        await asyncio.get_running_loop().run_in_executor(
-                            None,
-                            extract_wav_chunk,
-                            wav_path,
-                            chunk_path,
-                            start_s,
-                            end_s,
-                        )
-                        chunk_result = await transcribe_local_wav(chunk_path, language)
-                    finally:
-                        cleanup_file(chunk_path)
-
-                text = (chunk_result.get("text") or "").strip()
-                if text:
-                    chunk_texts.append(text)
-                if not detected_language and chunk_result.get("language"):
-                    detected_language = chunk_result.get("language")
-
-                job["chunks_completed"] = idx
-                job["progress"] = 65 + int(30 * idx / max(total_chunks, 1))
-
             result = {
-                "text": merge_chunk_texts(chunk_texts),
-                "language": detected_language or language,
-                "word_timestamps": [],
-                "subtitle_segments": [],
+                "text": local_result.text,
+                "language": local_result.language,
+                "word_timestamps": local_result.word_timestamps,
+                "subtitle_segments": local_result.subtitle_segments,
             }
 
         job["status"] = "completed"

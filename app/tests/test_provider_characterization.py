@@ -10,7 +10,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import main
-from transcription import MistralTranscriptionProvider
+from transcription import LocalTranscriptionProvider, MistralTranscriptionProvider
 
 
 class RecordingJob(dict[str, Any]):
@@ -73,6 +73,7 @@ def make_job(input_path: Path, **overrides: Any) -> RecordingJob:
 def run_job(
     job: RecordingJob,
     mistral_operation: Any = None,
+    local_provider: LocalTranscriptionProvider | None = None,
 ) -> None:
     main.JOBS["job-1"] = job
     provider = (
@@ -80,7 +81,7 @@ def run_job(
         if mistral_operation is not None
         else None
     )
-    asyncio.run(main.process_job("job-1", provider))
+    asyncio.run(main.process_job("job-1", provider, local_provider))
 
 
 def stub_normalization(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -114,8 +115,6 @@ class TestLocalProviderCharacterization:
         input_path = tmp_path / "input.mp3"
         input_path.write_bytes(b"caller owned")
         normalized_paths = stub_normalization(monkeypatch)
-        monkeypatch.setattr(main, "wav_duration_seconds", lambda path: 30.0)
-        monkeypatch.setattr(main, "LOCAL_CHUNK_SECONDS", 480)
         transcription_calls: list[tuple[str, str, bytes]] = []
         transcription_states: list[tuple[Any, ...]] = []
 
@@ -133,11 +132,14 @@ class TestLocalProviderCharacterization:
             ))
             return {"text": "  hello world  ", "language": "en", "word_timestamps": []}
 
-        monkeypatch.setattr(main, "extract_wav_chunk", unexpected_extraction)
-        monkeypatch.setattr(main, "transcribe_local_wav", fake_transcribe)
         job = make_job(input_path)
 
-        run_job(job)
+        run_job(job, local_provider=LocalTranscriptionProvider(
+            extract=unexpected_extraction,
+            transcribe=fake_transcribe,
+            duration=lambda path: 30.0,
+            chunk_seconds=480,
+        ))
 
         assert len(normalized_paths) == 1
         assert transcription_calls == [
@@ -171,8 +173,6 @@ class TestLocalProviderCharacterization:
         input_path = tmp_path / "input.wav"
         input_path.write_bytes(b"caller owned")
         normalized_paths = stub_normalization(monkeypatch)
-        monkeypatch.setattr(main, "wav_duration_seconds", lambda path: 20.0)
-        monkeypatch.setattr(main, "LOCAL_CHUNK_SECONDS", 10)
         operation_order: list[tuple[str, str]] = []
         extraction_calls: list[tuple[str, str, float, float]] = []
         chunk_paths: list[str] = []
@@ -208,10 +208,13 @@ class TestLocalProviderCharacterization:
             ))
             return next(results)
 
-        monkeypatch.setattr(main, "extract_wav_chunk", fake_extract)
-        monkeypatch.setattr(main, "transcribe_local_wav", fake_transcribe)
 
-        run_job(job)
+        run_job(job, local_provider=LocalTranscriptionProvider(
+            extract=fake_extract,
+            transcribe=fake_transcribe,
+            duration=lambda path: 20.0,
+            chunk_seconds=10,
+        ))
 
         assert len(normalized_paths) == 1
         assert len(chunk_paths) == 3
@@ -263,8 +266,6 @@ class TestLocalProviderCharacterization:
         input_path = tmp_path / "input.ogg"
         input_path.write_bytes(b"caller owned")
         normalized_paths = stub_normalization(monkeypatch)
-        monkeypatch.setattr(main, "wav_duration_seconds", lambda path: 15.0)
-        monkeypatch.setattr(main, "LOCAL_CHUNK_SECONDS", 10)
         chunk_paths: list[str] = []
         transcribe_count = 0
 
@@ -284,11 +285,14 @@ class TestLocalProviderCharacterization:
                 raise RuntimeError("  vLLM transcription failed: unavailable  \n")
             return {"text": "first chunk", "language": "en"}
 
-        monkeypatch.setattr(main, "extract_wav_chunk", fake_extract)
-        monkeypatch.setattr(main, "transcribe_local_wav", fake_transcribe)
         job = make_job(input_path)
 
-        run_job(job)
+        run_job(job, local_provider=LocalTranscriptionProvider(
+            extract=fake_extract,
+            transcribe=fake_transcribe,
+            duration=lambda path: 15.0,
+            chunk_seconds=10,
+        ))
 
         assert transcribe_count == 2
         assert job["status"] == "failed"
