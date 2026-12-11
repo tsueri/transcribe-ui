@@ -18,6 +18,12 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from transcription import (
+    _extract_subtitle_segments,
+    _extract_word_timestamps,
+    _subtitle_segments_from_words,
+)
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -214,118 +220,6 @@ async def transcribe_local_wav(wav_path: str, language: str) -> dict[str, Any]:
         "language": payload.get("language") or language,
         "word_timestamps": [],
     }
-
-
-def _extract_word_timestamps(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    words: list[dict[str, Any]] = []
-    segments = payload.get("segments") or []
-    if isinstance(segments, list):
-        for segment in segments:
-            if not isinstance(segment, dict):
-                continue
-            seg_words = segment.get("words")
-            if isinstance(seg_words, list) and seg_words:
-                for word in seg_words:
-                    if isinstance(word, dict):
-                        words.append(word)
-                continue
-
-            # Fallback for APIs that return word-level timestamps directly as
-            # segment-like chunks containing text/start/end.
-            text = segment.get("text")
-            start = segment.get("start")
-            end = segment.get("end")
-            if not isinstance(text, str):
-                continue
-            if not isinstance(start, (int, float, str)) or not isinstance(end, (int, float, str)):
-                continue
-            try:
-                start_f = float(start)
-                end_f = float(end)
-            except (TypeError, ValueError):
-                continue
-            if end_f < start_f:
-                continue
-            words.append({"word": text.strip(), "start": start_f, "end": end_f})
-    return words
-
-
-def _extract_subtitle_segments(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
-    segments = payload.get("segments") or []
-    if not isinstance(segments, list):
-        return items
-
-    for segment in segments:
-        if not isinstance(segment, dict):
-            continue
-        start = segment.get("start")
-        end = segment.get("end")
-        text = segment.get("text")
-        speaker_id = segment.get("speaker_id")
-        if not isinstance(text, str):
-            continue
-        if not isinstance(start, (int, float, str)) or not isinstance(end, (int, float, str)):
-            continue
-        try:
-            start_f = float(start)
-            end_f = float(end)
-        except (TypeError, ValueError):
-            continue
-        if end_f <= start_f:
-            continue
-        items.append({
-            "start": start_f,
-            "end": end_f,
-            "text": text.strip(),
-            "speaker_id": speaker_id,
-        })
-    return items
-
-
-def _subtitle_segments_from_words(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    if not words:
-        return []
-    chunk_size = 8
-    segments: list[dict[str, Any]] = []
-    current: list[dict[str, Any]] = []
-
-    def flush() -> None:
-        nonlocal current
-        if not current:
-            return
-        starts: list[float] = []
-        ends: list[float] = []
-        for w in current:
-            start = w.get("start")
-            end = w.get("end")
-            if not isinstance(start, (int, float, str)) or not isinstance(end, (int, float, str)):
-                continue
-            try:
-                start_f = float(start)
-                end_f = float(end)
-            except (TypeError, ValueError):
-                continue
-            if end_f < start_f:
-                continue
-            starts.append(start_f)
-            ends.append(end_f)
-
-        text = " ".join(str(w.get("word") or w.get("text") or "").strip() for w in current).strip()
-        if text and starts and ends:
-            cue_start = min(starts)
-            cue_end = max(ends)
-            if cue_end <= cue_start:
-                cue_end = cue_start + 0.04
-            segments.append({"start": cue_start, "end": cue_end, "text": text})
-        current = []
-
-    for word in words:
-        current.append(word)
-        if len(current) >= chunk_size:
-            flush()
-    flush()
-    return segments
 
 
 async def transcribe_mistral_wav(
