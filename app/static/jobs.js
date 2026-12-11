@@ -3,6 +3,7 @@
 const progressBar = document.getElementById('progress-bar');
 const progressLabel = document.getElementById('progress-label');
 const queueLabel = document.getElementById('queue-label');
+const elapsedLabel = document.getElementById('elapsed-label');
 const progressGranularities = document.getElementById('progress-granularities');
 const jobTitle = document.getElementById('job-title');
 const errorSection = document.getElementById('error-section');
@@ -37,6 +38,7 @@ const synthesisByteSize = document.getElementById('synthesis-byte-size');
 
 const jobId = window.location.pathname.split('/').filter(Boolean).pop();
 let pollHandle = null;
+let elapsedHandle = null;
 let currentSubtitleSegments = [];
 let currentJob = null;
 
@@ -102,6 +104,43 @@ function setStatus(state, text) {
   serverStatus.textContent = text;
 }
 
+function formatElapsedTime(totalSeconds) {
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) return `${hours}h ${pad2(minutes)}m ${pad2(seconds)}s`;
+  if (minutes > 0) return `${minutes}m ${pad2(seconds)}s`;
+  return `${seconds}s`;
+}
+
+function stopElapsedTime() {
+  if (elapsedHandle) {
+    clearInterval(elapsedHandle);
+    elapsedHandle = null;
+  }
+  elapsedLabel.classList.add('hidden');
+  elapsedLabel.textContent = '';
+}
+
+function updateElapsedTime() {
+  const activeSynthesis = currentJob?.kind === 'synthesize'
+    && ['queued', 'processing'].includes(currentJob.status);
+  const createdAt = activeSynthesis ? Number(currentJob.created_at) : NaN;
+  if (!Number.isFinite(createdAt) || createdAt <= 0) {
+    stopElapsedTime();
+    return;
+  }
+
+  const elapsedSeconds = Math.max(0, Math.floor(Date.now() / 1000 - createdAt));
+  elapsedLabel.textContent = `Elapsed: ${formatElapsedTime(elapsedSeconds)} (includes queue time)`;
+  elapsedLabel.classList.remove('hidden');
+}
+
+function startElapsedTime() {
+  if (elapsedHandle) return;
+  elapsedHandle = setInterval(updateElapsedTime, 1000);
+}
+
 async function refreshJob() {
   try {
     const res = await fetch(`/api/jobs/${jobId}`);
@@ -114,11 +153,16 @@ async function refreshJob() {
   } catch (e) {
     showError(e.message || 'Failed to load job.');
     stopPolling();
+    stopElapsedTime();
   }
 }
 
 function renderJob(job) {
   currentJob = job;
+  updateElapsedTime();
+  if (job.kind === 'synthesize' && ['queued', 'processing'].includes(job.status)) {
+    startElapsedTime();
+  }
   const isSynthesis = job.kind === 'synthesize';
   jobModeTitle.textContent = isSynthesis ? 'Synthesis Job' : 'Transcription Job';
   newJobLink.href = isSynthesis ? '/synthesize' : '/';
