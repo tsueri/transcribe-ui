@@ -40,7 +40,7 @@ def test_transcription_request_is_immutable_and_stores_validated_options() -> No
         timestamp_granularities=("word",),
         want_subtitles=True,
         diarize=False,
-        context_bias="New_York,Boston",
+        context_bias=("New York", "Boston"),
     )
 
     assert request.normalized_wav_path == "/tmp/normalized.wav"
@@ -48,7 +48,7 @@ def test_transcription_request_is_immutable_and_stores_validated_options() -> No
     assert request.timestamp_granularities == ("word",)
     assert request.want_subtitles is True
     assert request.diarize is False
-    assert request.context_bias == "New_York,Boston"
+    assert request.context_bias == ("New York", "Boston")
     with pytest.raises(FrozenInstanceError):
         request.language = "en"
 

@@ -55,7 +55,7 @@ downloadTxt.addEventListener('click', () => {
   const options = currentJob?.options || {};
   const provider = currentJob?.provider || '';
   const segments = Array.isArray(currentJob?.subtitle_segments) ? currentJob.subtitle_segments : [];
-  const isDiarized = provider === 'mistral' && !!options.diarize && segments.length > 0;
+  const isDiarized = !!options.diarize && segments.length > 0;
   const content = isDiarized ? buildDiarizedTxt(segments) : resultsText.value;
   downloadFile(content, file, 'text/plain;charset=utf-8');
 });
@@ -114,7 +114,7 @@ function renderJob(job) {
   const granularities = Array.isArray(job.request_timestamp_granularities)
     ? job.request_timestamp_granularities
     : [];
-  if (provider === 'mistral') {
+  if (provider !== 'local') {
     progressGranularities.classList.remove('hidden');
     progressGranularities.textContent = `timestamp_granularities: [${granularities.join(', ')}]`;
   } else {
@@ -139,7 +139,7 @@ function renderJob(job) {
     resultsLanguage.textContent = `language: ${job.language || 'auto'}`;
     resultsProvider.textContent = `provider: ${provider}`;
 
-    if (provider === 'mistral') {
+    if (provider !== 'local') {
       const tsMode = options.word_timestamps ? 'word timestamps on' : 'word timestamps off';
       const diarizeMode = options.diarize ? 'diarization on' : 'diarization off';
       const biasMode = options.context_bias_enabled
@@ -164,21 +164,18 @@ function renderJob(job) {
     if (words.length > 0) {
       timestampsPanel.classList.remove('hidden');
       timestampsOutput.textContent = words
-        .map(w => `${w.start ?? '?'}-${w.end ?? '?'}: ${w.word ?? w.text ?? ''}`)
+        .map(w => `${w.start ?? '?'}-${w.end ?? '?'}: ${w.speaker_id ? `[${w.speaker_id}] ` : ''}${w.word ?? w.text ?? ''}`)
         .join('\n');
     } else {
       timestampsPanel.classList.add('hidden');
       timestampsOutput.textContent = '';
     }
 
-    const providerWantsWordSubs = provider === 'mistral' && !!options.word_timestamps;
     const subtitleSegments = Array.isArray(job.subtitle_segments) ? job.subtitle_segments : [];
-    const exportSegments = (providerWantsWordSubs && words.length > 0)
-      ? buildSegmentsFromWords(words)
-      : subtitleSegments;
-    const subtitleSource = (providerWantsWordSubs && words.length > 0)
-      ? 'word_timestamps'
-      : 'subtitle_segments';
+    // Prefer provider-built cues (they respect speaker changes); fall back to timed words.
+    const useWords = subtitleSegments.length === 0 && words.length > 0;
+    const exportSegments = useWords ? buildSegmentsFromWords(words) : subtitleSegments;
+    const subtitleSource = useWords ? 'word_timestamps' : 'subtitle_segments';
 
     currentSubtitleSegments = exportSegments;
     const canSrt = !!options.want_srt && exportSegments.length > 0;
@@ -186,7 +183,7 @@ function renderJob(job) {
     downloadSrt.classList.toggle('hidden', !canSrt);
     downloadVtt.classList.toggle('hidden', !canVtt);
 
-    if (provider === 'mistral' && (options.want_srt || options.want_vtt)) {
+    if (provider !== 'local' && (options.want_srt || options.want_vtt)) {
       resultsSubtitleSource.classList.remove('hidden');
       resultsSubtitleSource.textContent = `subtitle source: ${subtitleSource}`;
     } else {

@@ -1,6 +1,7 @@
 """Transcription Provider public types and implementations."""
 
 import asyncio
+import base64
 import importlib
 import logging
 import os
@@ -19,13 +20,21 @@ import httpx
 logger = logging.getLogger(__name__)
 
 MISTRAL_API_BASE_URL = os.environ.get("MISTRAL_API_BASE_URL", "https://api.mistral.ai/v1")
-MISTRAL_MODEL_ID = "voxtral-mini-2602"
+MISTRAL_MODEL_ID = os.environ.get("MISTRAL_MODEL_ID", "voxtral-small-transcribe-3")
 
 VLLM_BASE_URL = os.environ.get("VLLM_BASE_URL", "http://vllm:8000/v1")
 LOCAL_MODEL_ID = "mistralai/Voxtral-Mini-3B-2507"
 LOCAL_CHUNK_SECONDS = int(os.environ.get("LOCAL_CHUNK_SECONDS", str(8 * 60)))
 LOCAL_CHUNK_OVERLAP_SECONDS = 5
 LOCAL_TRANSCRIBE_TIMEOUT_SECONDS = float(os.environ.get("LOCAL_TRANSCRIBE_TIMEOUT_SECONDS", "600"))
+
+# Self-hosted Nemotron 3.5 Transcribe served by NeMo-Speech.cpp (OpenAI-style API).
+NEMOTRON_BASE_URL = (os.environ.get("NEMOTRON_BASE_URL") or "").strip().rstrip("/")
+NEMOTRON_API_KEY = (os.environ.get("NEMOTRON_API_KEY") or "").strip()
+NEMOTRON_MODEL_ID = os.environ.get("NEMOTRON_MODEL_ID", "salm")
+NEMOTRON_TIMEOUT_SECONDS = float(os.environ.get("NEMOTRON_TIMEOUT_SECONDS", "1800"))
+# The server accepts up to one hour of audio per request.
+NEMOTRON_MAX_AUDIO_SECONDS = int(os.environ.get("NEMOTRON_MAX_AUDIO_SECONDS", "3540"))
 
 
 @dataclass(frozen=True)
@@ -37,7 +46,7 @@ class TranscriptionRequest:
     timestamp_granularities: tuple[str, ...] = ()
     want_subtitles: bool = False
     diarize: bool = False
-    context_bias: str | None = None
+    context_bias: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -290,7 +299,261 @@ class LocalTranscriptionProvider(TranscriptionProvider):
         )
 
 
-MistralOperation = Callable[[str, str, list[str], bool, str | None], dict[str, Any]]
+NEMOTRON_LANGUAGE_NAMES = {
+    "en": "English",
+    "es": "Spanish",
+    "fr": "French",
+    "de": "German",
+    "it": "Italian",
+    "pt": "Portuguese",
+    "nl": "Dutch",
+    "hi": "Hindi",
+}
+NEMOTRON_SPEAKER_TAGS = " ".join(f"<spk:{n}>" for n in range(8))
+_SPEAKER_TAG_RE = re.compile(r"\s*<spk:\d+>\s*")
+_SENTENCE_END_RE = re.compile(r"[.!?…]['\"”’)]*$")
+
+# (wav_path, language, instruction, want_words) -> {"text", "language", "words"}
+NemotronOperation = Callable[[str, str, str, bool], Awaitable[dict[str, Any]]]
+
+
+def build_nemotron_instruction(
+    language: str,
+    diarize: bool,
+    context_terms: tuple[str, ...],
+) -> str:
+    """Build the text instruction that steers Nemotron 3.5 Transcribe."""
+    parts = ["Transcribe this audio with punctuation and capitalization."]
+    language_name = NEMOTRON_LANGUAGE_NAMES.get(language)
+    if language_name:
+        parts.append(f"The speech is in {language_name}.")
+    parts.append("Omit fillers and accidental repetitions.")
+    if diarize:
+        parts.append(f"Put speaker tags {NEMOTRON_SPEAKER_TAGS} on the transcription.")
+    if context_terms:
+        parts.append(f"Context terms: {', '.join(context_terms)}.")
+    return " ".join(parts)
+
+
+def _nemotron_speaker_id(raw: Any) -> str | None:
+    match = re.fullmatch(r"spk:(\d+)", str(raw or ""))
+    return f"speaker_{int(match.group(1)) + 1}" if match else None
+
+
+def _nemotron_words(payload_words: Any, diarize: bool) -> list[dict[str, Any]]:
+    words: list[dict[str, Any]] = []
+    if not isinstance(payload_words, list):
+        return words
+    for item in payload_words:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("word") or "").strip()
+        start, end = item.get("start"), item.get("end")
+        if not text or not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
+            continue
+        word: dict[str, Any] = {"word": text, "start": float(start), "end": float(end)}
+        if diarize:
+            word["speaker_id"] = _nemotron_speaker_id(item.get("speaker"))
+        words.append(word)
+    return words
+
+
+def _segments_from_nemotron_words(
+    words: list[dict[str, Any]],
+    diarize: bool,
+    *,
+    max_words: int = 14,
+    max_seconds: float = 7.0,
+    max_gap_seconds: float = 1.0,
+    min_sentence_words: int = 4,
+) -> list[dict[str, Any]]:
+    """Group timed words into subtitle cues; a cue never spans two speakers."""
+    segments: list[dict[str, Any]] = []
+    current: list[dict[str, Any]] = []
+
+    def flush() -> None:
+        nonlocal current
+        if current:
+            segment: dict[str, Any] = {
+                "start": current[0]["start"],
+                "end": max(current[-1]["end"], current[0]["start"] + 0.04),
+                "text": " ".join(w["word"] for w in current),
+            }
+            if diarize:
+                segment["speaker_id"] = current[0].get("speaker_id")
+            segments.append(segment)
+        current = []
+
+    for word in words:
+        if current:
+            previous = current[-1]
+            speaker_changed = diarize and word.get("speaker_id") != previous.get("speaker_id")
+            sentence_done = (
+                len(current) >= min_sentence_words and bool(_SENTENCE_END_RE.search(previous["word"]))
+            )
+            too_long = (
+                len(current) >= max_words or word["end"] - current[0]["start"] > max_seconds
+            )
+            gap = word["start"] - previous["end"] > max_gap_seconds
+            if speaker_changed or sentence_done or too_long or gap:
+                flush()
+        current.append(word)
+    flush()
+    return segments
+
+
+def _speaker_turns_text(segments: list[dict[str, Any]]) -> str:
+    turns: list[tuple[str, list[str]]] = []
+    for segment in segments:
+        speaker = segment.get("speaker_id") or "unknown"
+        if turns and turns[-1][0] == speaker:
+            turns[-1][1].append(segment["text"])
+        else:
+            turns.append((speaker, [segment["text"]]))
+    return "\n".join(f"{speaker}: {' '.join(texts)}" for speaker, texts in turns)
+
+
+async def _transcribe_nemotron_wav(
+    wav_path: str,
+    language: str,
+    instruction: str,
+    want_words: bool,
+    *,
+    base_url: str,
+    api_key: str,
+    model: str,
+    timeout: float,
+) -> dict[str, Any]:
+    with open(wav_path, "rb") as f:
+        audio_b64 = base64.b64encode(f.read()).decode("ascii")
+
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": instruction},
+                {"type": "input_audio", "input_audio": {"data": audio_b64, "format": "wav"}},
+            ],
+        }],
+    }
+    if language != "auto":
+        body["language"] = language
+    if want_words:
+        body["timestamp_granularities"] = ["word"]
+
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.post(f"{base_url}/chat/completions", json=body, headers=headers)
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"Nemotron server unreachable: {exc!r}") from exc
+
+    if resp.status_code != 200:
+        detail = resp.text
+        try:
+            payload = resp.json()
+            detail = (payload.get("error") or {}).get("message") or payload.get("detail") or detail
+        except Exception:
+            pass
+        raise RuntimeError(f"Nemotron transcription failed (HTTP {resp.status_code}): {detail}")
+
+    payload = resp.json()
+    structured = payload.get("transcription") or {}
+    content = ""
+    try:
+        content = payload["choices"][0]["message"]["content"] or ""
+    except (KeyError, IndexError, TypeError):
+        pass
+    return {
+        "text": content,
+        "language": structured.get("language"),
+        "words": structured.get("words") or [],
+    }
+
+
+class NemotronTranscriptionProvider(TranscriptionProvider):
+    """Self-hosted Nemotron 3.5 Transcribe provider (NeMo-Speech.cpp server).
+
+    One request transcribes up to an hour of audio. ``operation`` performs the
+    server call for a normalized WAV and defaults to the production HTTP call
+    configured by ``base_url``/``api_key`` (strings, or callables returning the
+    current value). ``duration`` reads the WAV length in seconds.
+    """
+
+    def __init__(
+        self,
+        operation: NemotronOperation | None = None,
+        *,
+        base_url: str | Callable[[], str] = lambda: NEMOTRON_BASE_URL,
+        api_key: str | Callable[[], str] = lambda: NEMOTRON_API_KEY,
+        model: str = NEMOTRON_MODEL_ID,
+        timeout: float = NEMOTRON_TIMEOUT_SECONDS,
+        max_audio_seconds: int = NEMOTRON_MAX_AUDIO_SECONDS,
+        duration: Callable[[str], float] | None = None,
+    ) -> None:
+        if operation is None:
+            async def operation(
+                wav_path: str, language: str, instruction: str, want_words: bool
+            ) -> dict[str, Any]:
+                return await _transcribe_nemotron_wav(
+                    wav_path,
+                    language,
+                    instruction,
+                    want_words,
+                    base_url=base_url() if callable(base_url) else base_url,
+                    api_key=api_key() if callable(api_key) else api_key,
+                    model=model,
+                    timeout=timeout,
+                )
+        self._operation = operation
+        self._max_audio_seconds = max_audio_seconds
+        self._duration = duration or wav_duration_seconds
+
+    async def transcribe(
+        self,
+        request: TranscriptionRequest,
+        on_progress: ChunkProgressCallback | None = None,
+    ) -> TranscriptionResult:
+        seconds = self._duration(request.normalized_wav_path)
+        if seconds > self._max_audio_seconds:
+            raise RuntimeError(
+                f"Recording is {seconds / 60:.0f} minutes long; the Nemotron provider "
+                f"accepts at most {self._max_audio_seconds // 60} minutes per job."
+            )
+
+        want_words = bool(
+            request.timestamp_granularities or request.want_subtitles or request.diarize
+        )
+        payload = await self._operation(
+            request.normalized_wav_path,
+            request.language,
+            build_nemotron_instruction(request.language, request.diarize, request.context_bias),
+            want_words,
+        )
+
+        text = _SPEAKER_TAG_RE.sub(" ", payload.get("text") or "").strip()
+        language = payload.get("language")
+        if not language or language == "und":
+            language = request.language
+
+        words = _nemotron_words(payload.get("words"), request.diarize) if want_words else []
+        segments = (
+            _segments_from_nemotron_words(words, request.diarize)
+            if words and (request.want_subtitles or request.diarize)
+            else []
+        )
+        if request.diarize and segments:
+            text = _speaker_turns_text(segments)
+        return TranscriptionResult(
+            text=text,
+            language=language,
+            word_timestamps=words if "word" in request.timestamp_granularities else [],
+            subtitle_segments=segments,
+        )
+
+
+MistralOperation = Callable[[str, str, list[str], bool, list[str] | None], dict[str, Any]]
 
 
 class MistralTranscriptionProvider(TranscriptionProvider):
@@ -300,6 +563,10 @@ class MistralTranscriptionProvider(TranscriptionProvider):
     the raw payload. It defaults to the production SDK/direct-HTTP operation,
     which reads ``api_key`` (a string, or a callable returning the current key)
     on every call.
+
+    Word granularity is passed through as requested; if the configured model
+    does not support it, Mistral's own error message fails the job. Diarization
+    requires segment timestamps (the job layer selects them).
     """
 
     def __init__(
@@ -315,7 +582,7 @@ class MistralTranscriptionProvider(TranscriptionProvider):
                 language: str,
                 timestamp_granularities: list[str],
                 diarize: bool,
-                context_bias: str | None,
+                context_bias: list[str] | None,
             ) -> dict[str, Any]:
                 return _transcribe_mistral_wav_sync(
                     wav_path,
@@ -376,7 +643,7 @@ class MistralTranscriptionProvider(TranscriptionProvider):
             request.language,
             effective_granularities,
             request.diarize,
-            request.context_bias,
+            list(request.context_bias) or None,
         )
         has_word = "word" in effective_granularities
         has_segment = "segment" in effective_granularities
@@ -509,7 +776,7 @@ def _transcribe_mistral_wav_sync(
     language: str,
     timestamp_granularities: list[str],
     diarize: bool,
-    context_bias: str | None,
+    context_bias: list[str] | None,
     api_key: str,
     base_url: str,
 ) -> dict[str, Any]:
@@ -517,11 +784,14 @@ def _transcribe_mistral_wav_sync(
         raise RuntimeError("Mistral API key not configured.")
 
     sdk_client_cls: Any = None
-    try:
-        sdk_module = importlib.import_module("mistralai")
-        sdk_client_cls = getattr(sdk_module, "Mistral", None)
-    except Exception:
-        sdk_client_cls = None
+    # mistralai >= 3 exposes the client under ``mistralai.client``.
+    for module_name in ("mistralai.client", "mistralai"):
+        try:
+            sdk_client_cls = getattr(importlib.import_module(module_name), "Mistral", None)
+        except Exception:
+            sdk_client_cls = None
+        if sdk_client_cls is not None:
+            break
 
     if sdk_client_cls is not None:
         client = sdk_client_cls(api_key=api_key)
@@ -538,7 +808,7 @@ def _transcribe_mistral_wav_sync(
         if diarize:
             kwargs["diarize"] = True
         if context_bias:
-            kwargs["context_bias"] = context_bias
+            kwargs["context_bias"] = list(context_bias)
 
         try:
             sdk_error_cls = getattr(
@@ -616,8 +886,8 @@ def _transcribe_mistral_wav_sync(
         data.append(("timestamp_granularities", granularity))
     if diarize:
         data.append(("diarize", "true"))
-    if context_bias:
-        data.append(("context_bias", context_bias))
+    for term in context_bias or []:
+        data.append(("context_bias", term))
 
     _RETRYABLE_STATUS_CODES = {429, 502, 503, 504}
     _RETRY_DELAYS = [4, 8, 16]

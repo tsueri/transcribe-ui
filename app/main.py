@@ -18,6 +18,8 @@ from fastapi.staticfiles import StaticFiles
 
 from transcription import (
     MISTRAL_API_BASE_URL,
+    NEMOTRON_API_KEY,
+    NEMOTRON_BASE_URL,
     VLLM_BASE_URL,
     ChunkCompleted,
     ChunkingStarted,
@@ -25,6 +27,7 @@ from transcription import (
     ChunkStarted,
     LocalTranscriptionProvider,
     MistralTranscriptionProvider,
+    NemotronTranscriptionProvider,
     TranscriptionProvider,
     TranscriptionRequest,
     cleanup_file,
@@ -36,7 +39,7 @@ logger = logging.getLogger(__name__)
 MISTRAL_API_KEY = (os.environ.get("MISTRAL_API_KEY") or "").strip()
 
 ALLOWED_LANGUAGES = {"auto", "en", "es", "fr", "de", "it", "pt", "nl", "hi"}
-ALLOWED_PROVIDERS = {"local", "mistral"}
+ALLOWED_PROVIDERS = {"local", "nemotron", "mistral"}
 
 MAX_QUEUED_JOBS = int(os.environ.get("MAX_QUEUED_JOBS", "10"))
 JOB_TTL_SECONDS = int(os.environ.get("JOB_TTL_SECONDS", "3600"))
@@ -47,15 +50,21 @@ ALLOWED_EXTENSIONS = {
 }
 
 LOCAL_JOB_QUEUE: asyncio.Queue[str] = asyncio.Queue()
+NEMOTRON_JOB_QUEUE: asyncio.Queue[str] = asyncio.Queue()
 EXTERNAL_JOB_QUEUE: asyncio.Queue[str] = asyncio.Queue()
 JOBS: dict[str, dict[str, Any]] = {}
 LOCAL_WORKER_TASK: asyncio.Task | None = None
+NEMOTRON_WORKER_TASK: asyncio.Task | None = None
 EXTERNAL_WORKER_TASK: asyncio.Task | None = None
 JOB_SEQ = 0
 
 
 def mistral_api_enabled() -> bool:
     return bool(MISTRAL_API_KEY)
+
+
+def nemotron_enabled() -> bool:
+    return bool(NEMOTRON_BASE_URL)
 
 
 def normalize_audio(input_path: str, output_path: str) -> None:
@@ -86,25 +95,33 @@ def parse_form_bool(value: str | None, default: bool = False) -> bool:
 
 
 def normalize_context_bias(raw: str | None) -> tuple[str, int]:
+    """Validate comma-separated context terms; returns (comma-joined terms, count).
+
+    Terms may contain spaces (they are free-form phrases for both providers).
+    """
     if raw is None:
         raise ValueError("context_bias is required when context bias is enabled.")
 
-    tokens = [part.strip() for part in raw.split(",")]
-    normalized_tokens: list[str] = []
-    for token in tokens:
-        token = re.sub(r"\s+", "_", token)
-        if not token:
+    terms: list[str] = []
+    for part in raw.split(","):
+        term = re.sub(r"\s+", " ", part).strip()
+        if not term:
             continue
-        if not re.fullmatch(r"[\w-]+", token):
-            raise ValueError("context_bias tokens may only contain letters (including accented), numbers, '_' or '-'.")
-        normalized_tokens.append(token)
+        if len(term) > 100:
+            raise ValueError("context_bias terms may be at most 100 characters long.")
+        if not re.fullmatch(r"[\w '’.&+/-]+", term):
+            raise ValueError(
+                "context_bias terms may only contain letters (including accented), numbers, "
+                "spaces and the characters ' . & + / -"
+            )
+        terms.append(term)
 
-    if not normalized_tokens:
-        raise ValueError("context_bias must contain at least one token.")
-    if len(normalized_tokens) > 100:
-        raise ValueError("context_bias supports at most 100 tokens.")
+    if not terms:
+        raise ValueError("context_bias must contain at least one term.")
+    if len(terms) > 100:
+        raise ValueError("context_bias supports at most 100 terms.")
 
-    return ",".join(normalized_tokens), len(normalized_tokens)
+    return ",".join(terms), len(terms)
 
 
 def queue_position(job_id: str) -> int | None:
@@ -193,6 +210,7 @@ def build_providers() -> dict[str, TranscriptionProvider]:
             api_key=lambda: MISTRAL_API_KEY,
             base_url=MISTRAL_API_BASE_URL,
         ),
+        "nemotron": NemotronTranscriptionProvider(),
     }
 
 
@@ -212,6 +230,8 @@ async def process_job(job_id: str, providers: dict[str, TranscriptionProvider]) 
         job["progress"] = TRANSCRIPTION_PROGRESS_BASE
         if job["provider"] == "mistral":
             job["message"] = "Transcribing with Mistral API"
+        elif job["provider"] == "nemotron":
+            job["message"] = "Transcribing with Nemotron"
         result = await providers[job["provider"]].transcribe(
             TranscriptionRequest(
                 normalized_wav_path=wav_path,
@@ -219,7 +239,7 @@ async def process_job(job_id: str, providers: dict[str, TranscriptionProvider]) 
                 timestamp_granularities=tuple(job.get("timestamp_granularities_effective") or ()),
                 want_subtitles=bool(job.get("want_srt") or job.get("want_vtt")),
                 diarize=bool(job.get("diarize")),
-                context_bias=job.get("context_bias"),
+                context_bias=tuple(job.get("context_terms") or ()),
             ),
             lambda event: apply_chunk_event(job, event),
         )
@@ -246,6 +266,8 @@ async def process_job(job_id: str, providers: dict[str, TranscriptionProvider]) 
 def queue_for_provider(provider: str) -> asyncio.Queue[str]:
     if provider == "mistral":
         return EXTERNAL_JOB_QUEUE
+    if provider == "nemotron":
+        return NEMOTRON_JOB_QUEUE
     return LOCAL_JOB_QUEUE
 
 
@@ -282,24 +304,24 @@ async def job_ttl_cleanup() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    global LOCAL_WORKER_TASK, EXTERNAL_WORKER_TASK
+    global LOCAL_WORKER_TASK, NEMOTRON_WORKER_TASK, EXTERNAL_WORKER_TASK
     providers = build_providers()
     LOCAL_WORKER_TASK = asyncio.create_task(queue_worker(LOCAL_JOB_QUEUE, providers))
+    NEMOTRON_WORKER_TASK = asyncio.create_task(queue_worker(NEMOTRON_JOB_QUEUE, providers))
     EXTERNAL_WORKER_TASK = asyncio.create_task(queue_worker(EXTERNAL_JOB_QUEUE, providers))
     cleanup_task = asyncio.create_task(job_ttl_cleanup())
+    worker_tasks = (LOCAL_WORKER_TASK, NEMOTRON_WORKER_TASK, EXTERNAL_WORKER_TASK)
     try:
         yield
     finally:
         cleanup_task.cancel()
-        for task in (LOCAL_WORKER_TASK, EXTERNAL_WORKER_TASK):
-            if task:
-                task.cancel()
-        for task in (cleanup_task, LOCAL_WORKER_TASK, EXTERNAL_WORKER_TASK):
-            if task:
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
+        for task in worker_tasks:
+            task.cancel()
+        for task in (cleanup_task, *worker_tasks):
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(title="Voxtral Transcription UI", lifespan=lifespan)
@@ -326,11 +348,26 @@ async def health() -> dict[str, Any]:
             vllm_ok = resp.status_code == 200
     except Exception as e:
         vllm_error = str(e)
+    nemotron_ok = False
+    nemotron_error = None
+    if nemotron_enabled():
+        try:
+            headers = {"Authorization": f"Bearer {NEMOTRON_API_KEY}"} if NEMOTRON_API_KEY else {}
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.get(f"{NEMOTRON_BASE_URL}/models", headers=headers)
+                nemotron_ok = resp.status_code == 200
+                if resp.status_code == 401:
+                    nemotron_error = "API key rejected"
+        except Exception as e:
+            nemotron_error = str(e)
     return {
         "status": "ok",
         "vllm_reachable": vllm_ok,
         "vllm_url": VLLM_BASE_URL,
         "mistral_api_enabled": mistral_api_enabled(),
+        "nemotron_enabled": nemotron_enabled(),
+        "nemotron_reachable": nemotron_ok,
+        **({"nemotron_error": nemotron_error} if nemotron_error else {}),
         **({"vllm_error": vllm_error} if vllm_error else {}),
     }
 
@@ -355,6 +392,8 @@ async def create_job(
         raise HTTPException(status_code=400, detail="Invalid provider.")
     if provider == "mistral" and not mistral_api_enabled():
         raise HTTPException(status_code=400, detail="Mistral API is not configured.")
+    if provider == "nemotron" and not nemotron_enabled():
+        raise HTTPException(status_code=400, detail="Nemotron server is not configured.")
 
     # Validate file extension against allowlist.
     file_ext = Path(file.filename or "").suffix.lower()
@@ -373,11 +412,14 @@ async def create_job(
             detail="Too many queued jobs. Please try again later.",
         )
 
-    word_timestamps_enabled = provider == "mistral" and parse_form_bool(word_timestamps, default=False)
-    diarize_enabled = provider == "mistral" and parse_form_bool(diarize, default=False)
-    if word_timestamps_enabled and diarize_enabled:
+    # The local vLLM provider takes no options; the other providers share them.
+    configurable = provider in {"mistral", "nemotron"}
+    word_timestamps_enabled = configurable and parse_form_bool(word_timestamps, default=False)
+    diarize_enabled = configurable and parse_form_bool(diarize, default=False)
+    if provider == "mistral" and word_timestamps_enabled and diarize_enabled:
+        # Mistral diarization needs segment timestamps; Nemotron supports both together.
         raise HTTPException(status_code=400, detail="word_timestamps and diarize cannot both be enabled.")
-    context_bias_is_enabled = provider == "mistral" and parse_form_bool(context_bias_enabled, default=False)
+    context_bias_is_enabled = configurable and parse_form_bool(context_bias_enabled, default=False)
     normalized_context_bias: str | None = None
     context_bias_count = 0
     if context_bias_is_enabled:
@@ -385,22 +427,19 @@ async def create_job(
             normalized_context_bias, context_bias_count = normalize_context_bias(context_bias)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-    want_srt_enabled = provider == "mistral" and parse_form_bool(want_srt, default=False)
-    want_vtt_enabled = provider == "mistral" and parse_form_bool(want_vtt, default=False)
+    want_srt_enabled = configurable and parse_form_bool(want_srt, default=False)
+    want_vtt_enabled = configurable and parse_form_bool(want_vtt, default=False)
 
     timestamp_granularities_requested: list[str] = []
-    if provider == "mistral":
-        if want_srt_enabled or want_vtt_enabled:
-            timestamp_granularities_requested.append("segment")
-        if word_timestamps_enabled:
-            timestamp_granularities_requested.append("word")
+    if want_srt_enabled or want_vtt_enabled:
+        timestamp_granularities_requested.append("segment")
+    if word_timestamps_enabled:
+        timestamp_granularities_requested.append("word")
 
     timestamp_granularities_effective: list[str] = []
     if "word" in timestamp_granularities_requested:
         timestamp_granularities_effective = ["word"]
-    elif "segment" in timestamp_granularities_requested:
-        timestamp_granularities_effective = ["segment"]
-    elif diarize_enabled:
+    elif "segment" in timestamp_granularities_requested or diarize_enabled:
         timestamp_granularities_effective = ["segment"]
 
     suffix = Path(file.filename or "upload").suffix or ".bin"
@@ -434,6 +473,7 @@ async def create_job(
         "diarize": diarize_enabled,
         "context_bias_enabled": context_bias_is_enabled,
         "context_bias": normalized_context_bias,
+        "context_terms": tuple(normalized_context_bias.split(",")) if normalized_context_bias else (),
         "context_bias_count": context_bias_count,
         "word_timestamps_data": [],
         "want_srt": want_srt_enabled,

@@ -20,6 +20,7 @@ from transcription import (
     ChunkStarted,
     LocalTranscriptionProvider,
     MistralTranscriptionProvider,
+    NemotronTranscriptionProvider,
     TranscriptionProvider,
     TranscriptionRequest,
     TranscriptionResult,
@@ -129,6 +130,7 @@ def make_job(input_path: Path, **overrides: Any) -> RecordingJob:
         "want_vtt": False,
         "diarize": False,
         "context_bias": None,
+        "context_terms": (),
         "result_text": "",
         "detected_language": None,
         "word_timestamps_data": [],
@@ -217,7 +219,7 @@ class TestRequestMapping:
             timestamp_granularities_effective=["segment", "word"],
             want_srt=True,
             diarize=True,
-            context_bias="Focused_Words",
+            context_terms=("Focused Words", "Quivello"),
         )
         mistral = FakeProvider()
 
@@ -230,7 +232,7 @@ class TestRequestMapping:
                 timestamp_granularities=("segment", "word"),
                 want_subtitles=True,
                 diarize=True,
-                context_bias="Focused_Words",
+                context_bias=("Focused Words", "Quivello"),
             )
         ]
         request = mistral.requests[0]
@@ -520,11 +522,12 @@ class TestCallerOwnedCleanup:
 
 
 class TestProviderMappingPath:
-    def test_production_mapping_has_exactly_the_two_adapters(self) -> None:
+    def test_production_mapping_has_exactly_the_three_adapters(self) -> None:
         providers = main.build_providers()
 
-        assert set(providers) == {"local", "mistral"}
+        assert set(providers) == {"local", "nemotron", "mistral"}
         assert isinstance(providers["local"], LocalTranscriptionProvider)
+        assert isinstance(providers["nemotron"], NemotronTranscriptionProvider)
         assert isinstance(providers["mistral"], MistralTranscriptionProvider)
 
     def test_queue_worker_passes_its_mapping_to_job_processing(
@@ -551,7 +554,7 @@ class TestProviderMappingPath:
         assert [request.language for request in local.requests] == ["it"]
         assert job["result_text"] == "ciao"
 
-    def test_lifespan_builds_the_mapping_once_and_feeds_both_workers(
+    def test_lifespan_builds_the_mapping_once_and_feeds_every_worker(
         self,
         monkeypatch: pytest.MonkeyPatch,
         normalized_paths: list[str],
@@ -559,29 +562,38 @@ class TestProviderMappingPath:
     ) -> None:
         local = FakeProvider(result=TranscriptionResult(text="lokal", language="de"))
         mistral = FakeProvider(result=TranscriptionResult(text="extern", language="fr"))
+        nemotron = FakeProvider(result=TranscriptionResult(text="selbst", language="it"))
         local_job = make_job(make_input(tmp_path), provider="local")
         external_dir = tmp_path / "external"
         external_dir.mkdir()
         external_job = make_job(make_input(external_dir), provider="mistral")
+        nemotron_dir = tmp_path / "nemotron"
+        nemotron_dir.mkdir()
+        nemotron_job = make_job(make_input(nemotron_dir), provider="nemotron")
         main.JOBS["local-job"] = local_job
         main.JOBS["external-job"] = external_job
+        main.JOBS["nemotron-job"] = nemotron_job
         builds: list[int] = []
 
         def fake_build() -> dict[str, TranscriptionProvider]:
             builds.append(1)
-            return {"local": local, "mistral": mistral}
+            return {"local": local, "nemotron": nemotron, "mistral": mistral}
 
         monkeypatch.setattr(main, "build_providers", fake_build)
 
         async def scenario() -> None:
             monkeypatch.setattr(main, "LOCAL_JOB_QUEUE", asyncio.Queue())
+            monkeypatch.setattr(main, "NEMOTRON_JOB_QUEUE", asyncio.Queue())
             monkeypatch.setattr(main, "EXTERNAL_JOB_QUEUE", asyncio.Queue())
             async with main.lifespan(main.app):
                 main.LOCAL_JOB_QUEUE.put_nowait("local-job")
+                main.NEMOTRON_JOB_QUEUE.put_nowait("nemotron-job")
                 main.EXTERNAL_JOB_QUEUE.put_nowait("external-job")
                 await main.LOCAL_JOB_QUEUE.join()
+                await main.NEMOTRON_JOB_QUEUE.join()
                 await main.EXTERNAL_JOB_QUEUE.join()
             assert main.LOCAL_WORKER_TASK.cancelled()
+            assert main.NEMOTRON_WORKER_TASK.cancelled()
             assert main.EXTERNAL_WORKER_TASK.cancelled()
 
         asyncio.run(scenario())
@@ -589,3 +601,4 @@ class TestProviderMappingPath:
         assert builds == [1]
         assert local_job["result_text"] == "lokal"
         assert external_job["result_text"] == "extern"
+        assert nemotron_job["result_text"] == "selbst"

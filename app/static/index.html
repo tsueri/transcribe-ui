@@ -4,13 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Voxtral Transcription</title>
-  <link rel="stylesheet" href="/static/style.css?v=15" />
+  <link rel="stylesheet" href="/static/style.css?v=16" />
 </head>
 <body>
   <div class="container">
     <header>
       <h1>Voxtral Transcription</h1>
-      <p class="subtitle">Queued file transcription with local and external models</p>
+      <p class="subtitle">Queued file transcription with local, self-hosted and external models</p>
       <div id="server-status" class="status-badge checking">Checking server...</div>
     </header>
 
@@ -20,7 +20,8 @@
 
         <div id="provider-tabs" class="source-tabs hidden" role="tablist" aria-label="Transcription provider">
           <button class="source-tab active" role="tab" aria-selected="true" data-provider="local">Local Model</button>
-          <button class="source-tab" role="tab" aria-selected="false" data-provider="mistral">Mistral API</button>
+          <button class="source-tab hidden" role="tab" aria-selected="false" data-provider="nemotron">Nemotron</button>
+          <button class="source-tab hidden" role="tab" aria-selected="false" data-provider="mistral">Mistral API</button>
         </div>
 
         <p id="provider-description" class="hint provider-description"></p>
@@ -75,7 +76,7 @@
           </select>
         </div>
 
-        <div id="mistral-options" class="model-options hidden">
+        <div id="provider-options" class="model-options hidden">
           <div class="options-row checkbox-row">
             <span class="label">Output formats</span>
             <label for="format-txt" class="checkbox-label">
@@ -91,7 +92,7 @@
               VTT
             </label>
           </div>
-          <div class="options-row checkbox-row">
+          <div id="word-timestamps-row" class="options-row checkbox-row">
             <label for="word-timestamps" class="checkbox-label">
               <input id="word-timestamps" type="checkbox" />
               Include word-level timestamps
@@ -113,8 +114,7 @@
             <label for="context-bias" class="label">Context bias</label>
             <input id="context-bias" class="input-url" type="text" placeholder="Chicago,Joplin,Boston" />
           </div>
-          <p id="context-bias-hint" class="hint hidden">Use comma-separated terms (max 100). Spaces are converted to underscores.</p>
-          <p class="hint">Word-level timestamps and diarization cannot be used together.</p>
+          <p id="context-bias-hint" class="hint hidden">Use comma-separated names and terms (max 100), for example: Quivello, Alder Creek, Winterthur.</p>
         </div>
 
         <button id="transcribe-btn" class="btn btn-primary" disabled>
@@ -135,6 +135,6 @@
     </footer>
   </div>
 
-  <script src="/static/app.js?v=15"></script>
+  <script src="/static/app.js?v=17"></script>
 </body>
 </html>

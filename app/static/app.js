@@ -16,7 +16,8 @@ const errorDismiss = document.getElementById('error-dismiss');
 const serverStatus = document.getElementById('server-status');
 const providerTabs = document.getElementById('provider-tabs');
 const providerDescription = document.getElementById('provider-description');
-const mistralOptions = document.getElementById('mistral-options');
+const providerOptions = document.getElementById('provider-options');
+const wordTimestampsRow = document.getElementById('word-timestamps-row');
 const wordTimestampsInput = document.getElementById('word-timestamps');
 const diarizeInput = document.getElementById('diarize');
 const contextBiasEnabledInput = document.getElementById('context-bias-enabled');
@@ -29,22 +30,29 @@ const formatVttInput = document.getElementById('format-vtt');
 let selectedFile = null;
 let activeProvider = 'local';
 let mistralEnabled = false;
+let nemotronEnabled = false;
 
 const descriptions = {
   local: 'Local model can be used for confidential transcriptions.',
-  mistral: 'External model can be used for public information.',
+  nemotron:
+    'Self-hosted Nemotron 3.5 Transcribe: speaker labels, word timestamps and context terms. '
+    + 'Audio stays on your own server (up to 59 minutes per file).',
+  mistral:
+    'External model can be used for public information. '
+    + 'Word-level timestamps and diarization cannot be used together.',
 };
+
+function providerAvailable(provider) {
+  if (provider === 'mistral') return mistralEnabled;
+  if (provider === 'nemotron') return nemotronEnabled;
+  return provider === 'local';
+}
 
 document.querySelectorAll('.source-tab').forEach(tab => {
   tab.addEventListener('click', () => {
     const provider = tab.dataset.provider;
-    if (!provider || (!mistralEnabled && provider !== 'local')) return;
+    if (!provider || !providerAvailable(provider)) return;
     activeProvider = provider;
-    document.querySelectorAll('.source-tab').forEach(t => {
-      const isActive = t === tab;
-      t.classList.toggle('active', isActive);
-      t.setAttribute('aria-selected', isActive ? 'true' : 'false');
-    });
     refreshProviderUi();
   });
 });
@@ -54,7 +62,14 @@ async function checkServerHealth() {
     const res = await fetch('/health');
     const data = await res.json();
     mistralEnabled = !!data.mistral_api_enabled;
-    setStatus(data.vllm_reachable ? 'online' : 'offline', data.vllm_reachable ? 'vLLM online' : 'vLLM offline');
+    nemotronEnabled = !!data.nemotron_enabled;
+    const parts = [`vLLM ${data.vllm_reachable ? 'online' : 'offline'}`];
+    let allOnline = !!data.vllm_reachable;
+    if (nemotronEnabled) {
+      parts.push(`Nemotron ${data.nemotron_reachable ? 'online' : 'offline'}`);
+      allOnline = allOnline && !!data.nemotron_reachable;
+    }
+    setStatus(allOnline ? 'online' : 'offline', parts.join(' · '));
     refreshProviderUi();
   } catch {
     setStatus('offline', 'App unreachable');
@@ -67,60 +82,65 @@ function setStatus(state, text) {
 }
 
 function refreshProviderUi() {
-  if (!mistralEnabled) {
-    activeProvider = 'local';
-    providerTabs.classList.add('hidden');
-  } else {
-    providerTabs.classList.remove('hidden');
-  }
-  mistralOptions.classList.toggle('hidden', activeProvider !== 'mistral');
+  if (!providerAvailable(activeProvider)) activeProvider = 'local';
+
+  document.querySelectorAll('.source-tab').forEach(tab => {
+    const provider = tab.dataset.provider;
+    const isActive = provider === activeProvider;
+    tab.classList.toggle('hidden', !providerAvailable(provider));
+    tab.classList.toggle('active', isActive);
+    tab.setAttribute('aria-selected', isActive ? 'true' : 'false');
+  });
+  providerTabs.classList.toggle('hidden', !mistralEnabled && !nemotronEnabled);
+
+  providerOptions.classList.toggle('hidden', activeProvider === 'local');
+  wordTimestampsRow.classList.remove('hidden');
   providerDescription.textContent = descriptions[activeProvider];
-  syncMistralToggles();
+  syncExclusiveToggles();
+  syncContextBiasToggle();
 }
 
-function syncMistralToggles() {
-  if (!wordTimestampsInput || !diarizeInput) return;
-  if (wordTimestampsInput.checked) {
-    diarizeInput.checked = false;
-    diarizeInput.disabled = true;
-  } else {
-    diarizeInput.disabled = false;
-  }
+// Mistral cannot combine word-level timestamps with diarization; Nemotron can.
+function syncExclusiveToggles() {
+  const exclusive = activeProvider === 'mistral';
+  wordTimestampsInput.disabled = exclusive && diarizeInput.checked;
+  diarizeInput.disabled = exclusive && wordTimestampsInput.checked;
+  if (exclusive && wordTimestampsInput.disabled) wordTimestampsInput.checked = false;
+  if (exclusive && diarizeInput.disabled) diarizeInput.checked = false;
+}
 
-  if (diarizeInput.checked) {
-    wordTimestampsInput.checked = false;
-    wordTimestampsInput.disabled = true;
-  } else {
-    wordTimestampsInput.disabled = false;
-  }
+wordTimestampsInput.addEventListener('change', syncExclusiveToggles);
+diarizeInput.addEventListener('change', syncExclusiveToggles);
 
+function syncContextBiasToggle() {
   const contextBiasEnabled = !!contextBiasEnabledInput.checked;
   contextBiasRow.classList.toggle('hidden', !contextBiasEnabled);
   contextBiasHint.classList.toggle('hidden', !contextBiasEnabled);
 }
 
-wordTimestampsInput.addEventListener('change', syncMistralToggles);
-diarizeInput.addEventListener('change', syncMistralToggles);
-contextBiasEnabledInput.addEventListener('change', syncMistralToggles);
+contextBiasEnabledInput.addEventListener('change', syncContextBiasToggle);
 
 function normalizeContextBias(raw) {
-  const tokens = String(raw || '')
+  const terms = String(raw || '')
     .split(',')
-    .map(t => t.trim().replace(/\s+/g, '_'))
+    .map(t => t.trim().replace(/\s+/g, ' '))
     .filter(Boolean);
 
-  if (tokens.length === 0) {
+  if (terms.length === 0) {
     throw new Error('Context bias must contain at least one term.');
   }
-  if (tokens.length > 100) {
+  if (terms.length > 100) {
     throw new Error('Context bias supports at most 100 terms.');
   }
-  for (const token of tokens) {
-    if (!/^[\p{L}\p{N}_-]+$/u.test(token)) {
-      throw new Error("Context bias terms may only contain letters (including accented), numbers, '_' or '-'.");
+  for (const term of terms) {
+    if (term.length > 100) {
+      throw new Error('Context bias terms may be at most 100 characters long.');
+    }
+    if (!/^[\p{L}\p{N}_ '’.&+/-]+$/u.test(term)) {
+      throw new Error("Context bias terms may only contain letters (including accented), numbers, spaces and the characters ' . & + / -");
     }
   }
-  return tokens.join(',');
+  return terms.join(',');
 }
 
 checkServerHealth();
@@ -202,8 +222,7 @@ async function createJob() {
     form.append('language', (languageSelect.value || 'auto').toLowerCase());
     form.append('provider', activeProvider);
 
-    if (activeProvider === 'mistral') {
-      syncMistralToggles();
+    if (activeProvider !== 'local') {
       form.append('word_timestamps', wordTimestampsInput.checked ? 'true' : 'false');
       form.append('diarize', diarizeInput.checked ? 'true' : 'false');
       form.append('context_bias_enabled', contextBiasEnabledInput.checked ? 'true' : 'false');

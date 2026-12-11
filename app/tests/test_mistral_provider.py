@@ -49,23 +49,21 @@ class TestOptionMapping:
             language="de",
             timestamp_granularities=("segment", "word"),
             diarize=True,
-            context_bias="New_York,Boston",
+            context_bias=("New York", "Boston"),
         ))
 
         assert operation.calls == [
-            ("/tmp/a.wav", "de", ["word"], True, "New_York,Boston")
+            ("/tmp/a.wav", "de", ["word"], True, ["New York", "Boston"])
         ]
 
-    def test_segment_granularity_and_defaults_are_passed_to_operation(self) -> None:
+    def test_segment_granularity_is_passed_to_operation(self) -> None:
         operation = FakeOperation({"text": "x"})
 
         transcribe(operation, TranscriptionRequest(
-            normalized_wav_path="/tmp/a.wav",
-            language="auto",
-            timestamp_granularities=("segment",),
+            "/tmp/a.wav", "en", timestamp_granularities=("segment",),
         ))
 
-        assert operation.calls == [("/tmp/a.wav", "auto", ["segment"], False, None)]
+        assert operation.calls == [("/tmp/a.wav", "en", ["segment"], False, None)]
 
     def test_no_granularity_passes_empty_list(self) -> None:
         operation = FakeOperation({"text": "x"})
@@ -80,27 +78,6 @@ class TestOptionMapping:
 
         transcribe(operation, TranscriptionRequest("/tmp/a.wav", "en"), events.append)
 
-        assert events == []
-
-
-    def test_emits_no_chunk_events_with_full_request_and_secondary_fallback(self) -> None:
-        events: list[Any] = []
-        operation = FakeOperation(
-            {"text": "x", "segments": []},
-            {"text": "x", "segments": [{"start": 0.0, "end": 1.0, "text": "x"}]},
-        )
-
-        result = transcribe(operation, TranscriptionRequest(
-            normalized_wav_path="/tmp/a.wav",
-            language="en",
-            timestamp_granularities=("word",),
-            want_subtitles=True,
-            diarize=False,
-            context_bias="Boston",
-        ), events.append)
-
-        assert len(operation.calls) == 2
-        assert result.subtitle_segments != []
         assert events == []
 
 
@@ -119,6 +96,23 @@ class TestResultMapping:
 
         assert result.text == "Segment text"
         assert result.language == "auto"
+
+    def test_subtitle_segments_are_extracted_when_segments_are_requested(self) -> None:
+        operation = FakeOperation({
+            "text": "x",
+            "segments": [
+                {"text": " A cue ", "start": "1.0", "end": "2.5", "speaker_id": "s1"}
+            ],
+        })
+
+        result = transcribe(operation, TranscriptionRequest(
+            "/tmp/a.wav", "en", timestamp_granularities=("segment",),
+        ))
+
+        assert result.subtitle_segments == [
+            {"start": 1.0, "end": 2.5, "text": "A cue", "speaker_id": "s1"}
+        ]
+        assert result.word_timestamps == []
 
     def test_word_timestamps_are_extracted_and_derive_requested_subtitles(self) -> None:
         words = [
@@ -149,21 +143,15 @@ class TestResultMapping:
 
         assert result.word_timestamps == []
 
-    def test_subtitle_segments_are_extracted_for_segment_granularity(self) -> None:
+    def test_segments_are_ignored_when_not_requested(self) -> None:
         operation = FakeOperation({
             "text": "x",
-            "segments": [
-                {"text": " A cue ", "start": "1.0", "end": "2.5", "speaker_id": "s1"}
-            ],
+            "segments": [{"text": "cue", "start": 0.0, "end": 1.0}],
         })
 
-        result = transcribe(operation, TranscriptionRequest(
-            "/tmp/a.wav", "en", timestamp_granularities=("segment",),
-        ))
+        result = transcribe(operation, TranscriptionRequest("/tmp/a.wav", "en"))
 
-        assert result.subtitle_segments == [
-            {"start": 1.0, "end": 2.5, "text": "A cue", "speaker_id": "s1"}
-        ]
+        assert result.subtitle_segments == []
 
 
 class TestSecondarySegmentFallback:
@@ -174,7 +162,7 @@ class TestSecondarySegmentFallback:
             timestamp_granularities=("word",),
             want_subtitles=True,
             diarize=True,
-            context_bias="Focused_Words",
+            context_bias=("Focused Words",),
         )
         values.update(overrides)
         return TranscriptionRequest(**values)
@@ -191,8 +179,8 @@ class TestSecondarySegmentFallback:
         result = transcribe(operation, self.word_request())
 
         assert operation.calls == [
-            ("/tmp/a.wav", "de", ["word"], True, "Focused_Words"),
-            ("/tmp/a.wav", "de", ["segment"], True, "Focused_Words"),
+            ("/tmp/a.wav", "de", ["word"], True, ["Focused Words"]),
+            ("/tmp/a.wav", "de", ["segment"], True, ["Focused Words"]),
         ]
         assert result.text == "Primary text"
         assert result.language == "en"
@@ -257,6 +245,14 @@ class TestFailures:
 
         assert len(operation.calls) == 1
 
+    def test_model_rejection_of_word_granularity_surfaces_the_api_message(self) -> None:
+        operation = FakeOperation(RuntimeError(
+            "Mistral API transcription failed: Word-level segments are not enabled for this model"
+        ))
+
+        with pytest.raises(RuntimeError, match="Word-level segments are not enabled"):
+            transcribe(operation, TranscriptionRequest("/tmp/a.wav", "en", ("word",)))
+
     def test_caller_owned_file_is_not_removed(self, tmp_path: Path) -> None:
         wav = tmp_path / "a.wav"
         wav.write_bytes(b"wav")
@@ -293,16 +289,58 @@ class TestFailures:
 
         assert keys == ["first", "second"]
 
-    def test_segment_fallback_supplies_subtitle_segments_on_new_result(self) -> None:
-        operation = FakeOperation(
-            {"text": "x", "segments": []},
-            {"segments": [{"start": 0.0, "end": 1.0, "text": "cue"}]},
+
+class TestWireFormat:
+    """The direct-HTTP fallback sends one ``context_bias`` field per term."""
+
+    def test_http_fallback_repeats_context_bias_and_uses_the_v3_model(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        import transcription
+
+        sent: dict[str, Any] = {}
+
+        class FakeResponse:
+            status_code = 200
+            text = "{}"
+
+            def json(self) -> dict[str, Any]:
+                return {"text": "ok"}
+
+        class FakeClient:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            def __enter__(self) -> "FakeClient":
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+            def post(self, url: str, headers: dict[str, str], files: list[Any]) -> FakeResponse:
+                sent["url"] = url
+                sent["fields"] = [(k, v[1]) for k, v in files if k != "file"]
+                return FakeResponse()
+
+        monkeypatch.setattr(transcription, "httpx", type("H", (), {
+            "Client": FakeClient,
+            "TimeoutException": TimeoutError,
+        }))
+        monkeypatch.setattr(transcription.importlib, "import_module", _raise_import_error)
+        wav = tmp_path / "a.wav"
+        wav.write_bytes(b"wav")
+
+        transcription._transcribe_mistral_wav_sync(
+            str(wav), "de", ["segment"], True, ["Alder Creek", "Quivello"], "key", "https://api.test/v1",
         )
 
-        result = transcribe(operation, TranscriptionRequest(
-            "/tmp/a.wav", "en", ("word",), want_subtitles=True,
-        ))
+        assert sent["url"] == "https://api.test/v1/audio/transcriptions"
+        assert ("model", transcription.MISTRAL_MODEL_ID) in sent["fields"]
+        assert transcription.MISTRAL_MODEL_ID.endswith("transcribe-3")
+        assert ("timestamp_granularities", "segment") in sent["fields"]
+        assert ("diarize", "true") in sent["fields"]
+        assert [v for k, v in sent["fields"] if k == "context_bias"] == ["Alder Creek", "Quivello"]
 
-        assert result.subtitle_segments == [
-            {"start": 0.0, "end": 1.0, "text": "cue", "speaker_id": None}
-        ]
+
+def _raise_import_error(name: str) -> Any:
+    raise ImportError(name)

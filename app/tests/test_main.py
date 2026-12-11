@@ -29,9 +29,9 @@ class TestNormalizeContextBias:
         assert result == "Chicago,Boston,NYC"
         assert count == 3
 
-    def test_spaces_converted_to_underscores(self):
-        result, count = normalize_context_bias("New York, Los Angeles")
-        assert result == "New_York,Los_Angeles"
+    def test_spaces_inside_terms_are_kept(self):
+        result, count = normalize_context_bias("New  York, Alder Creek Design")
+        assert result == "New York,Alder Creek Design"
         assert count == 2
 
     def test_empty_tokens_filtered(self):
@@ -51,6 +51,14 @@ class TestNormalizeContextBias:
         with pytest.raises(ValueError, match="letters"):
             normalize_context_bias("Chicago@#!")
 
+    def test_prompt_markup_is_rejected(self):
+        with pytest.raises(ValueError, match="letters"):
+            normalize_context_bias("<spk:0>,[PROMPT_INJECTION]")
+
+    def test_overlong_term_raises(self):
+        with pytest.raises(ValueError, match="at most 100 characters"):
+            normalize_context_bias("x" * 101)
+
     def test_unicode_chars_allowed(self):
         result, count = normalize_context_bias("München,café,Ångström,naïve,résumé")
         assert result == "München,café,Ångström,naïve,résumé"
@@ -61,12 +69,12 @@ class TestNormalizeContextBias:
         assert result == "äöü,ÄÖÜ,straße"
         assert count == 3
 
-    def test_max_100_tokens(self):
+    def test_max_100_terms(self):
         tokens = ",".join(f"token{i}" for i in range(101))
         with pytest.raises(ValueError, match="at most 100"):
             normalize_context_bias(tokens)
 
-    def test_exactly_100_tokens(self):
+    def test_exactly_100_terms(self):
         tokens = ",".join(f"token{i}" for i in range(100))
         result, count = normalize_context_bias(tokens)
         assert count == 100
