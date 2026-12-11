@@ -24,6 +24,7 @@ from transcription import (
     TranscriptionRequest,
     TranscriptionResult,
     build_chunk_ranges,
+    cleanup_file,
     merge_chunk_texts,
     wav_duration_seconds,
     _extract_subtitle_segments,
@@ -460,3 +461,25 @@ class TestMergeChunkTextsOverlapRules:
         first = " ".join(words)
         second = " ".join(words[:45] + ["tail"])
         assert merge_chunk_texts([first, second]) == f"{first} {second}"
+
+
+# ── cleanup_file ──────────────────────────────────────────────────────────────
+
+
+class TestCleanupFile:
+    def test_none_path(self):
+        # Should not raise
+        cleanup_file(None)
+
+    def test_empty_string(self):
+        cleanup_file("")
+
+    def test_nonexistent_file(self):
+        cleanup_file("/tmp/nonexistent_file_abc123xyz")
+
+    def test_existing_file_deleted(self):
+        fd, path = tempfile.mkstemp()
+        os.close(fd)
+        assert Path(path).exists()
+        cleanup_file(path)
+        assert not Path(path).exists()

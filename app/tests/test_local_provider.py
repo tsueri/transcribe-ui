@@ -231,3 +231,32 @@ def test_transcribe_works_without_a_progress_callback(tmp_path: Path) -> None:
     request = TranscriptionRequest(normalized_wav_path=str(wav), language="auto")
 
     assert asyncio.run(provider.transcribe(request)).text == "ok"
+
+
+def test_mistral_only_request_options_are_ignored(tmp_path: Path) -> None:
+    wav = tmp_path / "normalized.wav"
+    wav.write_bytes(b"normalized")
+    calls: list[tuple[str, str]] = []
+
+    async def transcribe(wav_path: str, language: str) -> dict[str, Any]:
+        calls.append((wav_path, language))
+        return {"text": "hello", "language": "en"}
+
+    provider = LocalTranscriptionProvider(
+        transcribe=transcribe, duration=lambda path: 30.0, chunk_seconds=480
+    )
+    request = TranscriptionRequest(
+        normalized_wav_path=str(wav),
+        language="de",
+        timestamp_granularities=("word", "segment"),
+        want_subtitles=True,
+        diarize=True,
+        context_bias="Chicago,Boston",
+    )
+
+    result = asyncio.run(provider.transcribe(request))
+
+    assert calls == [(str(wav), "de")]
+    assert result.text == "hello"
+    assert result.word_timestamps == []
+    assert result.subtitle_segments == []
